@@ -8,16 +8,34 @@
  * import { createGeminiAction } from '@agentiny/gemini';
  * import { Agent } from '@agentiny/core';
  *
- * const agent = new Agent();
- * const llmAction = createGeminiAction(
- *   { apiKey: process.env.GOOGLE_API_KEY! },
- *   {
- *     prompt: (state) => `Analyze: ${state.data}`,
- *     onResponse: (response, state) => { state.analysis = response; }
- *   }
- * );
+ * const agent = new Agent({
+ *   initialState: { data: '' }
+ * });
+ *
+ * const analyzeAction = createGeminiAction({
+ *   prompt: (state) => `Analyze: ${state.data}`,
+ *   onResponse: (result, state) => {
+ *     state.analysis = result.text;
+ *   },
+ * });
+ *
+ * agent.addTrigger({
+ *   id: 'analyze',
+ *   check: (state) => !!state.data && !state.analysis,
+ *   actions: [analyzeAction],
+ * });
  * ```
  */
 
 export { createGeminiAction } from './adapter';
-export type { GeminiConfig, GeminiOptions } from './adapter';
+export type {
+  GeminiActionOptions,
+  GeminiActionResult,
+  GeminiCompatibleClient,
+  GeminiContent,
+  GeminiGenerateContentConfig,
+  GeminiGenerateContentRequest,
+  GeminiMessage,
+  GeminiRole,
+  GeminiUsage,
+} from './types';

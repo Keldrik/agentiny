@@ -1,140 +1,362 @@
-import type { ActionFn } from '@agentiny/core';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenAI } from '@google/genai';
+import type { ActionContext, ActionFn } from '@agentiny/core';
+import { assertPromptSource, buildContents, resolveSystem } from './messages';
+import { buildResponseConfig, isZodLike, jsonSchemaFromZod, parseStructured } from './schema';
+import type {
+  GeminiActionOptions,
+  GeminiActionResult,
+  GeminiCompatibleClient,
+  GeminiGenerateContentConfig,
+  GeminiGenerateContentRequest,
+  GeminiUsage,
+} from './types';
+
+const DEFAULT_MODEL = 'gemini-flash-latest';
+
+type ActionClient = GoogleGenAI | GeminiCompatibleClient;
 
 /**
- * Google Gemini configuration
+ * Creates a Gemini action for an agenTiny agent.
+ *
+ * The Gemini client is created once (or taken from `options.client`) and reused
+ * on every invocation. When the agent passes an `ActionContext`, its abort
+ * signal is forwarded as `config.abortSignal`.
  */
-export interface GeminiConfig {
-  /**
-   * Google API key
-   */
-  apiKey: string;
-  /**
-   * Model to use (default: gemini-flash-latest)
-   */
-  model?: string;
-  /**
-   * Base URL for API
-   */
-  baseURL?: string;
-}
-
-/**
- * Options for Gemini action
- */
-export interface GeminiOptions<TState = unknown> {
-  /**
-   * Function to generate prompt from state
-   */
-  prompt: (state: TState) => string;
-  /**
-   * Callback when response is received
-   */
-  onResponse: (response: string, state: TState) => void;
-  /**
-   * Maximum tokens in response
-   */
-  maxTokens?: number;
-  /**
-   * Temperature for model (0-2)
-   */
-  temperature?: number;
-}
-
-/**
- * Creates a Gemini action for the agent
- *
- * Creates a reusable action function that calls the Google Gemini API with a message
- * generated from the agent's state. The response is passed to the onResponse
- * callback for state updates or other side effects.
- *
- * @template TState - The type of the agent's state
- * @param config - Gemini configuration including API key and optional model
- * @param options - Action options including prompt generator and response callback
- * @returns Action function that calls Gemini API and updates state via callback
- * @throws {Error} When Gemini API call fails
- *
- * @example
- * ```typescript
- * import { createGeminiAction } from '@agentiny/gemini';
- * import { Agent } from '@agentiny/core';
- *
- * interface AnalysisState {
- *   data: string;
- *   analysis?: string;
- * }
- *
- * const agent = new Agent<AnalysisState>({ initialState: { data: '' } });
- *
- * agent.addTrigger({
- *   id: 'analyze',
- *   check: (state) => !!state.data && !state.analysis,
- *   actions: [
- *     createGeminiAction(
- *       { apiKey: process.env.GOOGLE_API_KEY! },
- *       {
- *         prompt: (state) => `Analyze this data: ${state.data}`,
- *         onResponse: (response, state) => {
- *           state.analysis = response;
- *         }
- *       }
- *     )
- *   ]
- * });
- * ```
- */
-export function createGeminiAction<TState = unknown>(
-  config: GeminiConfig,
-  options: GeminiOptions<TState>,
+export function createGeminiAction<TState = unknown, TParsed = string>(
+  options: GeminiActionOptions<TState, TParsed>,
 ): ActionFn<TState> {
-  return async (state: TState): Promise<void> => {
-    const model = config.model ?? 'gemini-flash-latest';
-    const prompt = options.prompt(state);
+  assertPromptSource(options);
 
-    // Initialize Google Generative AI client with API key
-    const client = new GoogleGenerativeAI(config.apiKey);
+  const client: ActionClient = options.client ?? createClient(options.apiKey, options.baseURL);
 
-    // Get the generative model
-    const generativeModel = client.getGenerativeModel({ model });
+  return async (state: TState, ctx?: ActionContext): Promise<void> => {
+    const model = options.model ?? DEFAULT_MODEL;
+    const request = await buildRequest(options, state, model, ctx);
 
-    // Build generation configuration
-    const generationConfig: {
-      maxOutputTokens?: number;
-      temperature?: number;
-    } = {};
-
-    if (options.maxTokens !== undefined) {
-      generationConfig.maxOutputTokens = options.maxTokens;
+    if (options.onDelta !== undefined) {
+      const streamResult = await completeStream(client, request, options.onDelta, state, model);
+      const result = toActionResult<TParsed>(
+        streamResult.text,
+        options.schema,
+        streamResult.usage,
+        streamResult.finishReason,
+        streamResult.model,
+        streamResult.raw,
+      );
+      await options.onResponse(result, state);
+      return;
     }
 
-    if (options.temperature !== undefined) {
-      generationConfig.temperature = options.temperature;
-    }
-
-    // Build request with proper Content structure
-    const request = {
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: prompt }],
-        },
-      ],
-      generationConfig:
-        Object.keys(generationConfig).length > 0
-          ? (generationConfig as {
-              maxOutputTokens?: number;
-              temperature?: number;
-            })
-          : undefined,
-    };
-
-    // Call Gemini API with the prompt
-    const response = await generativeModel.generateContent(request);
-
-    // Extract message content from response
-    const messageContent = response.response.text();
-
-    // Call the response callback with the extracted content
-    options.onResponse(messageContent, state);
+    const response = await callGenerate(client, request);
+    const extracted = extractResponse(response, model);
+    const result = toActionResult<TParsed>(
+      extracted.text,
+      options.schema,
+      extracted.usage,
+      extracted.finishReason,
+      extracted.model,
+      response,
+    );
+    await options.onResponse(result, state);
   };
+}
+
+function createClient(apiKey: string | undefined, baseURL: string | undefined): GoogleGenAI {
+  if (apiKey !== undefined && baseURL !== undefined) {
+    return new GoogleGenAI({ apiKey, httpOptions: { baseUrl: baseURL } });
+  }
+  if (apiKey !== undefined) {
+    return new GoogleGenAI({ apiKey });
+  }
+  if (baseURL !== undefined) {
+    return new GoogleGenAI({ httpOptions: { baseUrl: baseURL } });
+  }
+  return new GoogleGenAI({});
+}
+
+async function buildRequest<TState, TParsed>(
+  options: GeminiActionOptions<TState, TParsed>,
+  state: TState,
+  model: string,
+  ctx: ActionContext | undefined,
+): Promise<GeminiGenerateContentRequest> {
+  const request: GeminiGenerateContentRequest = {
+    model,
+    contents: buildContents(options, state),
+  };
+
+  const config: GeminiGenerateContentConfig = {};
+
+  const system = resolveSystem(options, state);
+  if (system !== undefined) {
+    config.systemInstruction = system;
+  }
+
+  if (options.maxTokens !== undefined) {
+    config.maxOutputTokens = options.maxTokens;
+  }
+
+  if (options.temperature !== undefined) {
+    config.temperature = options.temperature;
+  }
+
+  if (ctx?.signal !== undefined) {
+    config.abortSignal = ctx.signal;
+  }
+
+  // `schemaName` is accepted for adapter parity and intentionally not sent.
+  // `responseJsonSchema` has no name field.
+  const responseConfig = buildResponseConfig(options.schema);
+  if (responseConfig !== undefined) {
+    config.responseMimeType = responseConfig.responseMimeType;
+    if (responseConfig.responseJsonSchema !== undefined) {
+      config.responseJsonSchema = responseConfig.responseJsonSchema;
+    } else if (isZodLike(options.schema)) {
+      const converted = await jsonSchemaFromZod(options.schema);
+      if (converted !== undefined) {
+        config.responseJsonSchema = converted;
+      }
+    }
+  }
+
+  if (hasConfig(config)) {
+    request.config = config;
+  }
+
+  return request;
+}
+
+function hasConfig(config: GeminiGenerateContentConfig): boolean {
+  return (
+    config.systemInstruction !== undefined ||
+    config.maxOutputTokens !== undefined ||
+    config.temperature !== undefined ||
+    config.abortSignal !== undefined ||
+    config.responseMimeType !== undefined ||
+    config.responseJsonSchema !== undefined
+  );
+}
+
+function toActionResult<TParsed>(
+  text: string,
+  schema: unknown,
+  usage: GeminiUsage | undefined,
+  finishReason: string | null,
+  model: string,
+  raw: unknown,
+): GeminiActionResult<TParsed> {
+  const data = resolveData<TParsed>(text, schema);
+  const result: GeminiActionResult<TParsed> = {
+    text,
+    data,
+    finishReason,
+    model,
+    raw,
+  };
+
+  if (usage !== undefined) {
+    result.usage = usage;
+  }
+
+  return result;
+}
+
+function resolveData<TParsed>(text: string, schema: unknown): TParsed {
+  if (schema === undefined) {
+    return text as TParsed;
+  }
+
+  return parseStructured<TParsed>(text, schema);
+}
+
+interface ExtractedResponse {
+  text: string;
+  usage?: GeminiUsage;
+  finishReason: string | null;
+  model: string;
+  raw: unknown;
+}
+
+function extractResponse(response: unknown, fallbackModel: string): ExtractedResponse {
+  const record = asRecord(response);
+  const candidate = firstCandidate(record);
+  const finishReason =
+    typeof candidate?.['finishReason'] === 'string' ? candidate['finishReason'] : null;
+  const model =
+    typeof record?.['modelVersion'] === 'string' ? record['modelVersion'] : fallbackModel;
+  const extracted: ExtractedResponse = {
+    text: extractText(record),
+    finishReason,
+    model,
+    raw: response,
+  };
+
+  const usage = mapUsage(record?.['usageMetadata']);
+  if (usage !== undefined) {
+    extracted.usage = usage;
+  }
+
+  return extracted;
+}
+
+/**
+ * Concatenates non-thought text parts. Falls back to a string `text` field when
+ * the response has no candidate parts (the SDK's `text` getter does the same skip).
+ */
+function extractText(record: Record<string, unknown> | undefined): string {
+  const candidate = firstCandidate(record);
+  const content = asRecord(candidate?.['content']);
+  const parts = content?.['parts'];
+
+  if (Array.isArray(parts)) {
+    let text = '';
+    let anyText = false;
+    for (const part of parts) {
+      const partRecord = asRecord(part);
+      if (partRecord === undefined || partRecord['thought'] === true) {
+        continue;
+      }
+      if (typeof partRecord['text'] === 'string') {
+        anyText = true;
+        text += partRecord['text'];
+      }
+    }
+    if (anyText || parts.length > 0) {
+      return text;
+    }
+  }
+
+  if (typeof record?.['text'] === 'string') {
+    return record['text'];
+  }
+
+  return '';
+}
+
+async function callGenerate(
+  client: ActionClient,
+  request: GeminiGenerateContentRequest,
+): Promise<unknown> {
+  return client.models.generateContent(request as never);
+}
+
+async function callStream(
+  client: ActionClient,
+  request: GeminiGenerateContentRequest,
+): Promise<unknown> {
+  return client.models.generateContentStream(request as never);
+}
+
+async function completeStream<TState>(
+  client: ActionClient,
+  request: GeminiGenerateContentRequest,
+  onDelta: (delta: string, state: TState) => void | Promise<void>,
+  state: TState,
+  fallbackModel: string,
+): Promise<ExtractedResponse> {
+  const response = await callStream(client, request);
+  const stream = asAsyncIterable(response);
+
+  let text = '';
+  let finishReason: string | null = null;
+  let model = fallbackModel;
+  let usage: GeminiUsage | undefined;
+  let lastChunk: unknown = response;
+
+  for await (const chunk of stream) {
+    lastChunk = chunk;
+    const extracted = extractResponse(chunk, model);
+
+    if (extracted.text.length > 0) {
+      text += extracted.text;
+      await onDelta(extracted.text, state);
+    }
+
+    if (extracted.finishReason !== null) {
+      finishReason = extracted.finishReason;
+    }
+
+    model = extracted.model;
+
+    if (extracted.usage !== undefined) {
+      usage = extracted.usage;
+    }
+  }
+
+  const extracted: ExtractedResponse = {
+    text,
+    finishReason,
+    model,
+    raw: lastChunk,
+  };
+
+  if (usage !== undefined) {
+    extracted.usage = usage;
+  }
+
+  return extracted;
+}
+
+function asAsyncIterable(value: unknown): AsyncIterable<unknown> {
+  if (isAsyncIterable(value)) {
+    return value;
+  }
+
+  throw new Error('createGeminiAction: expected a streaming response from the Gemini client');
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Symbol.asyncIterator in value &&
+    typeof (value as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function'
+  );
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === 'object' && value !== null) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function firstCandidate(
+  record: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const candidates = record?.['candidates'];
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return undefined;
+  }
+  return asRecord(candidates[0]);
+}
+
+function mapUsage(value: unknown): GeminiUsage | undefined {
+  const record = asRecord(value);
+  if (record === undefined) {
+    return undefined;
+  }
+
+  const usage: GeminiUsage = {};
+  if (typeof record['promptTokenCount'] === 'number') {
+    usage.promptTokens = record['promptTokenCount'];
+  }
+  if (typeof record['candidatesTokenCount'] === 'number') {
+    usage.completionTokens = record['candidatesTokenCount'];
+  }
+  if (typeof record['totalTokenCount'] === 'number') {
+    usage.totalTokens = record['totalTokenCount'];
+  } else if (usage.promptTokens !== undefined || usage.completionTokens !== undefined) {
+    usage.totalTokens = (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0);
+  }
+
+  if (
+    usage.promptTokens === undefined &&
+    usage.completionTokens === undefined &&
+    usage.totalTokens === undefined
+  ) {
+    return undefined;
+  }
+
+  return usage;
 }
