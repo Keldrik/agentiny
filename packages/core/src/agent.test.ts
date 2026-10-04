@@ -835,6 +835,310 @@ describe('Agent', () => {
     });
   });
 
+  describe('message-channel events', () => {
+    type MessageQueue = {
+      base: number;
+      items: unknown[];
+      cursors: Map<string, number>;
+    };
+
+    function internalsOf<T>(target: Agent<T>) {
+      return target as unknown as {
+        _eventEmissionCount: Map<string, number>;
+        _eventMode: Map<string, 'signal' | 'message'>;
+        _eventQueues: Map<string, MessageQueue>;
+      };
+    }
+
+    it('delivers each payload in order, one fire per emit', async () => {
+      const seen: unknown[] = [];
+      agent.on('msg', [
+        (_state, ctx) => {
+          seen.push(ctx?.payload);
+        },
+      ]);
+
+      await agent.start();
+      agent.emitEvent('msg', 'a');
+      agent.emitEvent('msg', 'b');
+      agent.emitEvent('msg', 'c');
+      await agent.settle();
+
+      expect(seen).toEqual(['a', 'b', 'c']);
+    });
+
+    it('retries the same head after a failed condition, then delivers the next payload', async () => {
+      const stateAgent = new Agent<{ ready: boolean }>({ initialState: { ready: false } });
+      const seen: unknown[] = [];
+      const seenByCondition: unknown[] = [];
+
+      stateAgent.on(
+        'msg',
+        [
+          (state, ctx) => {
+            seenByCondition.push(ctx?.payload);
+            return state.ready;
+          },
+        ],
+        [
+          (_state, ctx) => {
+            seen.push(ctx?.payload);
+          },
+        ],
+      );
+
+      await stateAgent.start();
+      stateAgent.emitEvent('msg', 'head');
+      stateAgent.emitEvent('msg', 'next');
+      await stateAgent.settle();
+      expect(seen).toEqual([]);
+      expect(seenByCondition.length).toBeGreaterThan(0);
+      expect(seenByCondition.every((payload) => payload === 'head')).toBe(true);
+
+      stateAgent.updateState({ ready: true });
+      await stateAgent.settle();
+      await stateAgent.stop();
+
+      expect(seen).toEqual(['head', 'next']);
+    });
+
+    it('lets one listener accept a payload while another stays on that head', async () => {
+      const stateAgent = new Agent<{ ready: boolean }>({ initialState: { ready: false } });
+      const waiting = vi.fn();
+      const ready = vi.fn();
+
+      stateAgent.on('msg', [(state) => state.ready], [waiting]);
+      stateAgent.on('msg', [ready]);
+
+      await stateAgent.start();
+      stateAgent.emitEvent('msg', 'head');
+      await stateAgent.settle();
+
+      expect(waiting).not.toHaveBeenCalled();
+      expect(ready).toHaveBeenCalledTimes(1);
+      expect(ready.mock.calls[0]?.[1]).toMatchObject({ payload: 'head' });
+
+      stateAgent.updateState({ ready: true });
+      await stateAgent.settle();
+      await stateAgent.stop();
+
+      expect(waiting).toHaveBeenCalledTimes(1);
+      expect(waiting.mock.calls[0]?.[1]).toMatchObject({ payload: 'head' });
+      expect(ready).toHaveBeenCalledTimes(1);
+    });
+
+    it('delivers an explicit undefined payload', async () => {
+      const seen: Array<unknown> = [];
+      agent.on('msg', [
+        (_state, ctx) => {
+          seen.push(ctx);
+        },
+      ]);
+
+      await agent.start();
+      agent.emitEvent('msg', undefined);
+      await agent.settle();
+
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toBeDefined();
+      expect('payload' in (seen[0] as object)).toBe(true);
+      expect((seen[0] as { payload?: unknown }).payload).toBeUndefined();
+    });
+
+    it('omits payload on a bare signal emit', async () => {
+      const action = vi.fn();
+      agent.on('saved', [action]);
+
+      await agent.start();
+      agent.emitEvent('saved');
+      await agent.settle();
+
+      const ctx = action.mock.calls[0]?.[1] as { payload?: unknown } | undefined;
+      expect(ctx).toBeDefined();
+      expect(ctx).not.toHaveProperty('payload');
+    });
+
+    it('passes the peeked payload into the generated check', async () => {
+      const seen: unknown[] = [];
+      const id = agent.on('msg', [vi.fn()]);
+      const trigger = agent.getTrigger(id);
+      expect(trigger).toBeDefined();
+      const inner = trigger?.check;
+      if (!trigger || !inner) {
+        throw new Error('missing trigger');
+      }
+      trigger.check = (state, ctx) => {
+        if (ctx && 'payload' in ctx) {
+          seen.push(ctx.payload);
+        }
+        return inner(state, ctx);
+      };
+
+      await agent.start();
+      agent.emitEvent('msg', { n: 1 });
+      await agent.settle();
+
+      expect(seen).toEqual([{ n: 1 }]);
+    });
+
+    it('rejects a payload emit on a signal channel without changing the count', () => {
+      agent.on('saved', [vi.fn()]);
+      agent.emitEvent('saved');
+      agent.emitEvent('saved');
+
+      expect(() => agent.emitEvent('saved', { id: 'a' })).toThrow(AgentError);
+      try {
+        agent.emitEvent('saved', { id: 'a' });
+      } catch (error) {
+        expect(error).toBeInstanceOf(AgentError);
+        expect((error as AgentError).code).toBe('EVENT_CHANNEL_MISMATCH');
+      }
+
+      expect(internalsOf(agent)._eventEmissionCount.get('saved')).toBe(2);
+      expect(internalsOf(agent)._eventQueues.has('saved')).toBe(false);
+    });
+
+    it('rejects a bare emit on a message channel without changing the queue', () => {
+      agent.on('chat', [vi.fn()]);
+      agent.emitEvent('chat', 'hi');
+
+      expect(() => agent.emitEvent('chat')).toThrow(AgentError);
+      try {
+        agent.emitEvent('chat');
+      } catch (error) {
+        expect((error as AgentError).code).toBe('EVENT_CHANNEL_MISMATCH');
+      }
+
+      const queue = internalsOf(agent)._eventQueues.get('chat');
+      expect(queue?.items).toEqual(['hi']);
+    });
+
+    it('ignores a payload emit when nobody is listening', () => {
+      agent.emitEvent('nobody', { a: 1 });
+
+      expect(internalsOf(agent)._eventQueues.size).toBe(0);
+      expect(internalsOf(agent)._eventMode.size).toBe(0);
+    });
+
+    it('drops message bookkeeping with the last listener so the name can become a signal', async () => {
+      const id = agent.on('evt', [vi.fn()]);
+      agent.emitEvent('evt', 'a');
+      expect(internalsOf(agent)._eventMode.get('evt')).toBe('message');
+
+      agent.off(id);
+      expect(internalsOf(agent)._eventMode.has('evt')).toBe(false);
+      expect(internalsOf(agent)._eventQueues.has('evt')).toBe(false);
+
+      const action = vi.fn();
+      agent.on('evt', [action]);
+      await agent.start();
+      agent.emitEvent('evt');
+      agent.emitEvent('evt');
+      await agent.settle();
+
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(action.mock.calls[0]?.[1]).not.toHaveProperty('payload');
+    });
+
+    it('clearTriggers drops message mode and queues', () => {
+      agent.on('evt', [vi.fn()]);
+      agent.emitEvent('evt', 1);
+
+      agent.clearTriggers();
+
+      expect(internalsOf(agent)._eventMode.size).toBe(0);
+      expect(internalsOf(agent)._eventQueues.size).toBe(0);
+    });
+
+    it('does not replay queued messages to a listener that joins later', async () => {
+      const first = vi.fn();
+      const second = vi.fn();
+      agent.on('chat', [first]);
+
+      await agent.start();
+      agent.emitEvent('chat', 'a');
+      agent.emitEvent('chat', 'b');
+      await agent.settle();
+
+      agent.on('chat', [second]);
+      agent.emitEvent('chat', 'c');
+      await agent.settle();
+
+      expect(first.mock.calls.map((call) => call[1]?.payload)).toEqual(['a', 'b', 'c']);
+      expect(second.mock.calls.map((call) => call[1]?.payload)).toEqual(['c']);
+    });
+
+    it('delivers payloads emitted while stopped on the next start', async () => {
+      const seen: unknown[] = [];
+      agent.on('chat', [
+        (_state, ctx) => {
+          seen.push(ctx?.payload);
+        },
+      ]);
+
+      await agent.start();
+      await agent.stop();
+      agent.emitEvent('chat', 1);
+      agent.emitEvent('chat', 2);
+      await agent.start();
+      await agent.settle();
+
+      expect(seen).toEqual([1, 2]);
+    });
+
+    it('runs a delayed action with the payload captured at arm time', async () => {
+      const seen: unknown[] = [];
+      let sawFirst!: () => void;
+      const sawFirstPromise = new Promise<void>((resolve) => {
+        sawFirst = resolve;
+      });
+      const id = agent.on(
+        'msg',
+        [
+          (_state, ctx) => {
+            if (ctx?.payload === 'first') {
+              sawFirst();
+            }
+            return true;
+          },
+        ],
+        [
+          (_state, ctx) => {
+            seen.push(ctx?.payload);
+          },
+        ],
+      );
+      const trigger = agent.getTrigger(id);
+      expect(trigger).toBeDefined();
+      if (trigger) {
+        trigger.delay = 30;
+      }
+
+      await agent.start();
+      agent.emitEvent('msg', 'first');
+      await sawFirstPromise;
+      agent.emitEvent('msg', 'second');
+      await agent.settle();
+
+      expect(seen).toEqual(['first', 'second']);
+    });
+
+    it('removes a one-shot listener after a single message', async () => {
+      const action = vi.fn();
+      agent.on('chat', [action], false);
+
+      await agent.start();
+      agent.emitEvent('chat', 'a');
+      await agent.settle();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(agent.getAllTriggers()).toHaveLength(0);
+
+      agent.emitEvent('chat', 'b');
+      await agent.settle();
+      expect(action).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('removeEventTrigger()', () => {
     it('should remove specific event trigger', async () => {
       const action = vi.fn();

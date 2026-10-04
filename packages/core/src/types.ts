@@ -2,19 +2,29 @@
  * Function type for trigger checks
  *
  * @template TState - The type of the state object
+ * @template TPayload - Payload carried by a message-channel event, when this check is an event listener
  * @param state - Current state
+ * @param ctx - Optional execution context. Message deliveries include `payload`.
  * @returns Boolean or promise resolving to boolean indicating if trigger should fire
  */
-export type TriggerFn<TState = unknown> = (state: TState) => boolean | Promise<boolean>;
+export type TriggerFn<TState = unknown, TPayload = unknown> = (
+  state: TState,
+  ctx?: ActionContext<TPayload>,
+) => boolean | Promise<boolean>;
 
 /**
  * Function type for condition checks
  *
  * @template TState - The type of the state object
+ * @template TPayload - Payload carried by a message-channel event, when this condition is on an event listener
  * @param state - Current state
+ * @param ctx - Optional execution context. Message deliveries include `payload`.
  * @returns Boolean or promise resolving to boolean indicating if condition is met
  */
-export type ConditionFn<TState = unknown> = (state: TState) => boolean | Promise<boolean>;
+export type ConditionFn<TState = unknown, TPayload = unknown> = (
+  state: TState,
+  ctx?: ActionContext<TPayload>,
+) => boolean | Promise<boolean>;
 
 /**
  * Function type for `waitFor()` predicates
@@ -29,20 +39,28 @@ export type ConditionFn<TState = unknown> = (state: TState) => boolean | Promise
 export type WaitForPredicate<TState = unknown> = (state: TState) => boolean;
 
 /**
- * Context passed as the optional second argument to action functions.
+ * Context passed as the optional second argument to checks, conditions, and actions.
  *
- * Actions may ignore this argument. Long-running actions should observe
+ * Callbacks may ignore this argument. Long-running actions should observe
  * `signal` and abort when the agent is stopped or paused.
+ *
+ * @template TPayload - Payload type for a message-channel delivery
  */
-export interface ActionContext {
+export interface ActionContext<TPayload = unknown> {
   /**
    * Aborted when the agent is stopped or paused.
    */
   signal: AbortSignal;
   /**
-   * Id of the trigger that invoked this action.
+   * Id of the trigger that invoked this callback.
    */
   triggerId: string;
+  /**
+   * Present only for a message-channel delivery.
+   * Absent on signal events and on triggers that are not event listeners.
+   * The value may itself be `undefined`.
+   */
+  payload?: TPayload;
 }
 
 /**
@@ -50,12 +68,12 @@ export interface ActionContext {
  *
  * @template TState - The type of the state object
  * @param state - Current state (may be mutated)
- * @param ctx - Optional execution context (signal, triggerId)
+ * @param ctx - Optional execution context (signal, triggerId, and payload for message events)
  * @returns Void or promise
  */
-export type ActionFn<TState = unknown> = (
+export type ActionFn<TState = unknown, TPayload = unknown> = (
   state: TState,
-  ctx?: ActionContext,
+  ctx?: ActionContext<TPayload>,
 ) => void | Promise<void>;
 
 /**

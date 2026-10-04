@@ -1,4 +1,4 @@
-import type { ConditionFn } from './types';
+import type { ActionContext, ConditionFn } from './types';
 
 export interface ConditionResult {
   passed: boolean;
@@ -17,6 +17,7 @@ export interface ConditionResult {
  * @template TState - The type of the state object
  * @param conditions - Array of condition functions to evaluate
  * @param state - The current state to pass to each condition function
+ * @param ctx - Optional execution context. Forwarded as the second argument only when provided.
  * @returns A promise that resolves to a ConditionResult with pass/fail status and errors
  *
  * @example
@@ -59,6 +60,7 @@ export interface ConditionResult {
 export async function evaluateConditions<TState>(
   conditions: readonly ConditionFn<TState>[],
   state: TState,
+  ctx?: ActionContext,
 ): Promise<ConditionResult> {
   if (conditions.length === 0) {
     return { passed: true, errors: [] };
@@ -66,7 +68,9 @@ export async function evaluateConditions<TState>(
 
   for (const condition of conditions) {
     try {
-      const result = await Promise.resolve(condition(state));
+      const result = await Promise.resolve(
+        ctx !== undefined ? condition(state, ctx) : condition(state),
+      );
 
       if (!result) {
         return { passed: false, errors: [] };

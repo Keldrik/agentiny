@@ -51,6 +51,21 @@ interface ScheduleController {
   stop: (clearReady: boolean) => void;
 }
 
+type EventChannelMode = 'signal' | 'message';
+
+/**
+ * Shared queue for one message-channel event.
+ * Each listener keeps its own cursor so a failed condition holds that
+ * listener's head without dropping the message for anyone else.
+ */
+interface MessageQueue {
+  /** Absolute index of `items[0]`. Advances as the consumed prefix is trimmed. */
+  base: number;
+  items: unknown[];
+  /** Next absolute index this trigger should deliver. */
+  cursors: Map<string, number>;
+}
+
 /**
  * Core agent implementation for trigger-condition-action flows
  *
@@ -89,6 +104,12 @@ export class Agent<TState = unknown> {
   private _eventLastSeenByTrigger = new Map<string, Map<string, number>>();
   private _eventTriggers = new Map<string, Set<string>>();
   private _eventTriggerConsumers = new Map<string, () => void>();
+  private _eventTriggerPeeks = new Map<string, () => { payload: unknown } | undefined>();
+  /** Locked by the first emit that finds a listener. Cleared with the last listener. */
+  private _eventMode = new Map<string, EventChannelMode>();
+  private _eventQueues = new Map<string, MessageQueue>();
+  /** Payload consumed when a message delay was armed, delivered when the delay fires. */
+  private _pendingDelayPayload = new Map<string, { payload: unknown }>();
   private _triggerIdCounter = 0;
   private _consecutiveQuietCycles = 0;
   private _cascadeDepth = 0;
@@ -334,6 +355,7 @@ export class Agent<TState = unknown> {
     this._pendingDelayedExecutions = this._pendingDelayedExecutions.filter(
       (pendingId) => pendingId !== id,
     );
+    this._pendingDelayPayload.delete(id);
 
     // Clean up from event tracking maps
     this._eventLastSeenByTrigger.forEach((triggerMap) => {
@@ -347,9 +369,18 @@ export class Agent<TState = unknown> {
         this._eventTriggers.delete(event);
         this._eventEmissionCount.delete(event);
         this._eventLastSeenByTrigger.delete(event);
+        this._eventMode.delete(event);
+        this._eventQueues.delete(event);
+      } else {
+        const queue = this._eventQueues.get(event);
+        if (queue) {
+          queue.cursors.delete(id);
+          this._trimMessageQueue(queue);
+        }
       }
     }
     this._eventTriggerConsumers.delete(id);
+    this._eventTriggerPeeks.delete(id);
   }
 
   /**
@@ -365,11 +396,15 @@ export class Agent<TState = unknown> {
     this._scheduleControllers.clear();
     this._cancelAllDelayWaiters();
     this._pendingDelayedExecutions = [];
+    this._pendingDelayPayload.clear();
     this._triggers.clear();
     this._eventTriggers.clear();
     this._eventEmissionCount.clear();
     this._eventLastSeenByTrigger.clear();
     this._eventTriggerConsumers.clear();
+    this._eventTriggerPeeks.clear();
+    this._eventMode.clear();
+    this._eventQueues.clear();
     this._disabledTriggers.clear();
     this._triggerFireCount.clear();
     this._invalidateSortedTriggers();
@@ -573,6 +608,7 @@ export class Agent<TState = unknown> {
     this._stopAllScheduledTriggers(true);
     this._cancelAllDelayWaiters();
     this._pendingDelayedExecutions = [];
+    this._pendingDelayPayload.clear();
 
     // Wake the execution loop so it can exit immediately
     this._wake();
@@ -682,6 +718,7 @@ export class Agent<TState = unknown> {
     this._abortCurrentRun();
     this._cancelAllDelayWaiters();
     this._pendingDelayedExecutions = [];
+    this._pendingDelayPayload.clear();
 
     // Wake the loop so it exits its current wait immediately
     this._wake();
@@ -938,14 +975,43 @@ export class Agent<TState = unknown> {
     }
   }
 
-  private _buildActionContext(triggerId: string): ActionContext | undefined {
+  private _buildActionContext(
+    triggerId: string,
+    delivery?: { payload: unknown },
+  ): ActionContext | undefined {
     if (!this._abortController) {
       return undefined;
     }
-    return {
+    const ctx: ActionContext = {
       signal: this._abortController.signal,
       triggerId,
     };
+    if (delivery) {
+      ctx.payload = delivery.payload;
+    }
+    return ctx;
+  }
+
+  /**
+   * Drop the prefix of a message queue that every remaining listener has passed.
+   */
+  private _trimMessageQueue(queue: MessageQueue): void {
+    if (queue.cursors.size === 0) {
+      queue.items.length = 0;
+      queue.base = 0;
+      return;
+    }
+    let min = Number.POSITIVE_INFINITY;
+    for (const cursor of queue.cursors.values()) {
+      if (cursor < min) {
+        min = cursor;
+      }
+    }
+    const drop = min - queue.base;
+    if (drop > 0) {
+      queue.items.splice(0, drop);
+      queue.base = min;
+    }
   }
 
   /**
@@ -1192,6 +1258,7 @@ export class Agent<TState = unknown> {
       const triggerId = this._pendingDelayedExecutions.shift()!;
       const trigger = this._triggers.get(triggerId);
       if (!trigger) {
+        this._pendingDelayPayload.delete(triggerId);
         continue;
       }
       await this._runTriggerActions(trigger);
@@ -1224,9 +1291,14 @@ export class Agent<TState = unknown> {
       }
 
       const state = this._state.get();
+      const delivery = this._eventTriggerPeeks.get(trigger.id)?.();
+      const ctx = this._buildActionContext(trigger.id, delivery);
 
-      // Check if trigger condition is met
-      const checkResult = await Promise.resolve(trigger.check(state));
+      // Check if trigger condition is met. Pass ctx only when a run session
+      // exists so one-arg callbacks keep their arity, matching executeActions.
+      const checkResult = await Promise.resolve(
+        ctx !== undefined ? trigger.check(state, ctx) : trigger.check(state),
+      );
 
       if (!checkResult || !this._shouldRun) {
         return; // Trigger check failed, nothing to do
@@ -1234,7 +1306,7 @@ export class Agent<TState = unknown> {
 
       // Evaluate conditions (if any)
       const conditions = trigger.conditions ?? [];
-      const conditionResult = await evaluateConditions(conditions, state);
+      const conditionResult = await evaluateConditions(conditions, state, ctx);
 
       // Report any errors from condition evaluation
       if (conditionResult.errors.length > 0 && this._onError) {
@@ -1256,13 +1328,18 @@ export class Agent<TState = unknown> {
       // left the emission pending for a future cycle.
       this._eventTriggerConsumers.get(trigger.id)?.();
 
-      // Non-blocking delay: schedule and return so other triggers can evaluate
+      // Non-blocking delay: schedule and return so other triggers can evaluate.
+      // Snapshot the peeked payload first. The cursor has already moved, so the
+      // delayed action must not peek again.
       if (trigger.delay && trigger.delay > 0) {
+        if (delivery) {
+          this._pendingDelayPayload.set(trigger.id, delivery);
+        }
         this._scheduleDelay(trigger.id, trigger.delay);
         return;
       }
 
-      await this._runTriggerActions(trigger);
+      await this._runTriggerActions(trigger, ctx);
     } catch (error) {
       // Catch any unexpected errors and report them
       if (this._onError) {
@@ -1279,20 +1356,25 @@ export class Agent<TState = unknown> {
    * Execute a trigger's actions with a fresh state snapshot and handle
    * one-shot / maxFires bookkeeping.
    */
-  private async _runTriggerActions(trigger: Trigger<TState>): Promise<void> {
+  private async _runTriggerActions(trigger: Trigger<TState>, ctx?: ActionContext): Promise<void> {
     try {
       if (
         !this._shouldRun ||
         !this._triggers.has(trigger.id) ||
         this._disabledTriggers.has(trigger.id)
       ) {
+        this._pendingDelayPayload.delete(trigger.id);
         return;
       }
 
-      // Always re-read state immediately before execution (not a pre-delay snapshot)
+      // Always re-read state immediately before execution (not a pre-delay snapshot).
+      // A delay stores the payload that was consumed when it was armed. An immediate
+      // run already has that context and must not peek the next queued message.
       const state = this._state.get();
-      const ctx = this._buildActionContext(trigger.id);
-      const errors = await executeActions(trigger.actions, state, ctx);
+      const delayDelivery = this._pendingDelayPayload.get(trigger.id);
+      this._pendingDelayPayload.delete(trigger.id);
+      const actionCtx = ctx ?? this._buildActionContext(trigger.id, delayDelivery);
+      const errors = await executeActions(trigger.actions, state, actionCtx);
 
       // Report any errors from action execution
       if (errors.length > 0 && this._onError) {
@@ -1342,13 +1424,19 @@ export class Agent<TState = unknown> {
       timer: setTimeout(() => {
         this._removeDelayWaiter(triggerId, waiter);
         if (!this._shouldRun || !this._triggers.has(triggerId)) {
+          this._pendingDelayPayload.delete(triggerId);
           return;
         }
         if (!this._pendingDelayedExecutions.includes(triggerId)) {
           this._pendingDelayedExecutions.push(triggerId);
         }
-        // Wake the loop to drain the pending execution; do not set _stateChanged
-        // solely for a delay completion (avoids unnecessary full re-evaluation).
+        // Messages queued while this delay was in flight were not consumed.
+        // A pass during the wait may already have cleared the dirty flag, so
+        // request another pass when this listener still has a payload. Signal
+        // delays do not peek a payload and only wake, as before.
+        if (this._eventTriggerPeeks.get(triggerId)?.()) {
+          this._stateChanged = true;
+        }
         this._wake();
       }, delay),
       resolve: () => {
@@ -1445,42 +1533,90 @@ export class Agent<TState = unknown> {
   }
 
   /**
-   * Emit an event that triggers all event-based listeners
+   * Emit an event that triggers all event-based listeners.
    *
-   * Event emissions are coalesced wake signals, not a queue. Multiple
-   * `emitEvent('foo')` calls before the loop processes them fire each
-   * matching trigger **once**, not once per call. If you need per-message
-   * delivery, encode the count in state via `setState`.
+   * A bare `emitEvent(name)` is a coalesced wake signal. Several calls before
+   * the loop processes them fire each matching trigger once. Pass a second
+   * argument to enqueue one delivery per call, including `undefined`.
+   * `arguments.length` distinguishes the two: the first emit that finds a
+   * listener locks the name as either a signal or a message channel.
    *
-   * If a trigger's conditions fail on the cycle that processes the emission,
-   * the emission remains pending for that trigger; it will be re-evaluated
-   * on subsequent wake-ups and fire when the conditions are satisfied (or
-   * be dropped if the trigger is removed first).
+   * A failed condition does not consume that listener's pending signal or
+   * queue head. Later messages stay behind the head until it is accepted.
+   * Each listener has its own cursor.
    *
    * Emissions made while the agent is idle or stopped remain pending and are
    * processed on the next `start()`. Already-consumed emissions are not re-fired
    * across stop/start cycles.
    *
-   * If no trigger is currently listening for the event, the call is a no-op.
+   * If no trigger is currently listening for the event, the call is a no-op
+   * and does not lock the channel.
    *
    * @param event - The event name to emit
+   * @param payload - Present only when this call is a message delivery
+   * @throws {AgentError} `EVENT_CHANNEL_MISMATCH` when the name is already locked
+   *   to the other channel
    *
    * @example
    * ```typescript
-   * agent.emitEvent('user-login');
+   * agent.emitEvent('saved');
+   * agent.emitEvent('chat', { text: 'hi' });
    * ```
    */
-  emitEvent(event: string): void {
-    // If no trigger is currently listening to this event there is nothing to
-    // evaluate; skip both the counter bump (which would otherwise accumulate
-    // entries for dynamically-named events) and the wake.
+  emitEvent<TPayload = unknown>(event: string, payload?: TPayload): void {
+    // No listener: do not bump the counter, enqueue, or lock the channel.
+    // Dynamic event names must not accumulate bookkeeping.
     const listeners = this._eventTriggers.get(event);
     if (!listeners || listeners.size === 0) {
       return;
     }
+    if (arguments.length >= 2) {
+      this._emitMessage(event, payload, listeners);
+      return;
+    }
+    this._emitSignal(event);
+  }
+
+  private _emitSignal(event: string): void {
+    const mode = this._eventMode.get(event);
+    if (mode === 'message') {
+      throw new AgentError(
+        `Event "${event}" is a message channel and cannot be used as a signal`,
+        'EVENT_CHANNEL_MISMATCH',
+        { event, mode },
+      );
+    }
+    if (mode === undefined) {
+      this._eventMode.set(event, 'signal');
+    }
     const currentCount = this._eventEmissionCount.get(event) ?? 0;
     this._eventEmissionCount.set(event, currentCount + 1);
-    // Signal that triggers should be evaluated for this event emission
+    this._stateChanged = true;
+    this._wake();
+  }
+
+  private _emitMessage(event: string, payload: unknown, listeners: ReadonlySet<string>): void {
+    const mode = this._eventMode.get(event);
+    if (mode === 'signal') {
+      throw new AgentError(
+        `Event "${event}" is a signal channel and cannot be used as a message`,
+        'EVENT_CHANNEL_MISMATCH',
+        { event, mode },
+      );
+    }
+    let queue = this._eventQueues.get(event);
+    if (!queue) {
+      queue = { base: 0, items: [], cursors: new Map() };
+      this._eventQueues.set(event, queue);
+      this._eventMode.set(event, 'message');
+    }
+    const end = queue.base + queue.items.length;
+    for (const id of listeners) {
+      if (!queue.cursors.has(id)) {
+        queue.cursors.set(id, end);
+      }
+    }
+    queue.items.push(payload);
     this._stateChanged = true;
     this._wake();
   }
@@ -1491,10 +1627,11 @@ export class Agent<TState = unknown> {
    * This creates a trigger that fires when a specific event is emitted via emitEvent().
    * Supports optional conditions that must all pass before executing actions.
    *
-   * Delivery semantics: emissions are coalesced wake signals. Several
-   * `emitEvent(event)` calls between two cycles fire this trigger at most
-   * once. A pending emission is consumed only after `conditions` pass, so a
-   * failing condition leaves the emission armed for a later cycle.
+   * Bare emits are coalesced wake signals: several `emitEvent(event)` calls
+   * between two cycles fire this trigger at most once. Emits with a payload
+   * queue one delivery per call on `ctx.payload`. A name is locked to one
+   * channel by the first emit that finds a listener. A pending signal or
+   * queue head is consumed only after `conditions` pass.
    *
    * @template TState - The type of the agent's state
    * @param event - The event name to listen for
@@ -1512,10 +1649,12 @@ export class Agent<TState = unknown> {
    * agent.on('save', [checkPermission], [saveData], true);
    * ```
    */
-  on(
+  on<TPayload = unknown>(
     event: string,
-    actionsOrConditions: readonly ActionFn<TState>[] | readonly ConditionFn<TState>[],
-    actionsOrRepeat?: readonly ActionFn<TState>[] | boolean,
+    actionsOrConditions:
+      | readonly ActionFn<TState, TPayload>[]
+      | readonly ConditionFn<TState, TPayload>[],
+    actionsOrRepeat?: readonly ActionFn<TState, TPayload>[] | boolean,
     repeatOptional?: boolean,
   ): string {
     const triggerId = this._generateTriggerId();
@@ -1539,11 +1678,10 @@ export class Agent<TState = unknown> {
       repeat = repeatOptional ?? true;
     }
 
-    // Event triggers use coalesced wake-signal semantics: the trigger fires
-    // once per cycle in which at least one new emission is pending. The
-    // emission is only "consumed" (lastSeen advanced) after conditions pass,
-    // so a failing condition leaves the emission pending until conditions are
-    // satisfied on a later cycle or the trigger is removed.
+    // The channel is chosen by the first emit, so the check and consumer read
+    // the live mode. A message listener consumes one queued payload per pass.
+    // A signal listener consumes by advancing lastSeen to the current count.
+    // Either way, consumption runs only after conditions pass.
     const getTriggerEventMap = (): Map<string, number> => {
       let triggerEventMap = this._eventLastSeenByTrigger.get(event);
       if (!triggerEventMap) {
@@ -1556,16 +1694,67 @@ export class Agent<TState = unknown> {
     const trigger: Trigger<TState> = {
       id: triggerId,
       check: (): boolean => {
+        if (this._eventMode.get(event) === 'message') {
+          const queue = this._eventQueues.get(event);
+          if (!queue) {
+            return false;
+          }
+          const cursor = queue.cursors.get(triggerId);
+          if (cursor === undefined) {
+            return false;
+          }
+          return cursor < queue.base + queue.items.length;
+        }
         const currentEmissionCount = this._eventEmissionCount.get(event) ?? 0;
         const lastSeenCount = this._eventLastSeenByTrigger.get(event)?.get(triggerId) ?? 0;
         return currentEmissionCount > lastSeenCount;
       },
-      conditions,
-      actions,
+      conditions: conditions as readonly ConditionFn<TState>[] | undefined,
+      actions: actions as readonly ActionFn<TState>[],
       repeat,
     };
 
+    this._eventTriggerPeeks.set(triggerId, () => {
+      if (this._eventMode.get(event) !== 'message') {
+        return undefined;
+      }
+      const queue = this._eventQueues.get(event);
+      if (!queue) {
+        return undefined;
+      }
+      const cursor = queue.cursors.get(triggerId);
+      if (cursor === undefined) {
+        return undefined;
+      }
+      const index = cursor - queue.base;
+      if (index < 0 || index >= queue.items.length) {
+        return undefined;
+      }
+      return { payload: queue.items[index] };
+    });
+
     this._eventTriggerConsumers.set(triggerId, () => {
+      if (this._eventMode.get(event) === 'message') {
+        const queue = this._eventQueues.get(event);
+        if (!queue) {
+          return;
+        }
+        const cursor = queue.cursors.get(triggerId);
+        if (cursor === undefined) {
+          return;
+        }
+        const end = queue.base + queue.items.length;
+        if (cursor >= end) {
+          return;
+        }
+        const next = cursor + 1;
+        queue.cursors.set(triggerId, next);
+        this._trimMessageQueue(queue);
+        if (next < end) {
+          this._stateChanged = true;
+        }
+        return;
+      }
       const currentEmissionCount = this._eventEmissionCount.get(event) ?? 0;
       getTriggerEventMap().set(triggerId, currentEmissionCount);
     });
@@ -1577,6 +1766,15 @@ export class Agent<TState = unknown> {
       this._eventTriggers.set(event, new Set());
     }
     this._eventTriggers.get(event)?.add(triggerId);
+
+    // A listener that joins an existing message channel starts at the end.
+    // It does not replay payloads already queued for earlier listeners.
+    if (this._eventMode.get(event) === 'message') {
+      const queue = this._eventQueues.get(event);
+      if (queue && !queue.cursors.has(triggerId)) {
+        queue.cursors.set(triggerId, queue.base + queue.items.length);
+      }
+    }
 
     return triggerId;
   }

@@ -147,27 +147,49 @@ agent.once(
 
 ### Event Triggers
 
+An event name is either a signal or a message channel. The first `emitEvent`
+that finds a listener locks it. Mixing the two throws `EVENT_CHANNEL_MISMATCH`.
+An emit with no listener does nothing and does not lock the name.
+
+A bare call is a coalesced wake signal. Several `emitEvent('saved')` calls
+before the next cycle fire each listener once. Pass a payload to enqueue one
+delivery per call. `emitEvent('chat', undefined)` is a message whose payload
+is `undefined`, not a signal.
+
 ```typescript
-agent.on('saved', [
-  () => {
-    console.log('saved');
+agent.on<{ id: string }>('saved', [
+  (state, ctx) => {
+    state.lastId = ctx?.payload?.id;
   },
 ]);
 
-agent.emitEvent('saved');
-await agent.settle();
+agent.emitEvent('saved'); // signal, coalesced
+agent.emitEvent('saved', { id: 'a' }); // throws: name is already a signal
+
+agent.on<{ text: string }>('chat', [
+  (state, ctx) => {
+    state.last = ctx?.payload?.text;
+  },
+]);
+agent.emitEvent('chat', { text: 'hi' }); // one fire per call
 ```
 
-`emitEvent` is a coalesced wake signal, not a queue. Multiple
-`emitEvent('foo')` calls before the next cycle fire each matching trigger
-once, not once per call — if you need per-message delivery, model the count
-in state. A pending emission is consumed only after the trigger's conditions
-pass, so a failing condition leaves the emission armed until conditions are
-satisfied on a later cycle or the trigger is removed.
+`ctx.payload` is set on the check, the conditions, and the actions for that
+delivery. The property is absent for signal events and for triggers that are
+not event listeners.
+
+Each listener has its own cursor into the shared queue. A failed condition
+leaves that listener's head in place, and later payloads stay behind it until
+the head is accepted or the listener is removed. Other listeners can move
+ahead. One queued payload is delivered per listener per pass. A listener that
+joins after messages are already queued starts at the end and does not replay
+them. There is no queue length cap: a stuck condition retains every payload
+behind its head.
 
 Emissions made while the agent is idle or stopped stay pending and fire on
 the next `start()`. Already-consumed emissions are not re-fired across
-stop/start cycles.
+stop/start cycles. Removing the last listener clears the channel, so the next
+listener may lock the name either way.
 
 ### Wait For A Condition
 
@@ -356,7 +378,7 @@ stopped -> running
 - `at(time, conditions, actions, options?): string`
 - `every(interval, actions, options?): string`
 - `every(interval, conditions, actions, options?): string`
-- `emitEvent(event): void`
+- `emitEvent(event, payload?): void`
 - `removeEventTrigger(event, id): void`
 - `removeAllEventTriggersForEvent(event): void`
 - `getEventTriggersForEvent(event): Trigger[]`
@@ -365,15 +387,26 @@ stopped -> running
 ## Types
 
 ```typescript
-type TriggerFn<TState> = (state: TState) => boolean | Promise<boolean>;
-type ConditionFn<TState> = (state: TState) => boolean | Promise<boolean>;
+type TriggerFn<TState, TPayload = unknown> = (
+  state: TState,
+  ctx?: ActionContext<TPayload>,
+) => boolean | Promise<boolean>;
+type ConditionFn<TState, TPayload = unknown> = (
+  state: TState,
+  ctx?: ActionContext<TPayload>,
+) => boolean | Promise<boolean>;
 
-interface ActionContext {
+interface ActionContext<TPayload = unknown> {
   signal: AbortSignal;
   triggerId: string;
+  /** Present only for a message-channel delivery. The value may be `undefined`. */
+  payload?: TPayload;
 }
 
-type ActionFn<TState> = (state: TState, ctx?: ActionContext) => void | Promise<void>;
+type ActionFn<TState, TPayload = unknown> = (
+  state: TState,
+  ctx?: ActionContext<TPayload>,
+) => void | Promise<void>;
 
 interface AgentConfig<TState> {
   initialState?: TState;

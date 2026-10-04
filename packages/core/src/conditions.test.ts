@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { evaluateConditions } from './index';
+import { evaluateConditions, type ActionContext } from './index';
 
 describe('evaluateConditions', () => {
   describe('basic evaluation', () => {
@@ -191,6 +191,29 @@ describe('evaluateConditions', () => {
 
       const result = await evaluateConditions(conditions, {});
       expect(result.passed).toBe(true);
+    });
+  });
+
+  describe('context forwarding', () => {
+    it('forwards ctx as the second argument when provided', async () => {
+      const condition = vi.fn(() => true);
+      const ctx: ActionContext<number> = {
+        signal: new AbortController().signal,
+        triggerId: 't1',
+        payload: 7,
+      };
+
+      await evaluateConditions([condition], { count: 1 }, ctx);
+
+      expect(condition).toHaveBeenCalledWith({ count: 1 }, ctx);
+    });
+
+    it('omits the second argument when ctx is omitted', async () => {
+      const condition = vi.fn(() => true);
+
+      await evaluateConditions([condition], { count: 1 });
+
+      expect(condition.mock.calls[0]).toHaveLength(1);
     });
   });
 });
