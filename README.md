@@ -2,14 +2,18 @@
 
 Build reactive agents in TypeScript with state, triggers, conditions, and actions.
 
-Zero runtime dependencies. Full TypeScript support. Designed for in-process automation, workflow orchestration, and AI-assisted actions.
+Zero runtime dependencies in core. Full TypeScript support. Designed for in-process automation, event-driven pipelines, and AI-assisted actions with first-class Google Gemini, OpenAI, and Anthropic adapters.
 
 ```typescript
 import { Agent } from '@agentiny/core';
 
 const agent = new Agent({ initialState: { count: 0 } });
 
-agent.when((state) => state.count > 5, [(state) => console.log('Milestone reached:', state.count)]);
+agent.when(
+  (state) => state.count > 5,
+  [(state) => console.log('Milestone reached:', state.count)],
+  { fireOn: 'edge' },
+);
 
 await agent.start();
 agent.setState({ count: 10 });
@@ -19,58 +23,77 @@ await agent.stop();
 
 ## Packages
 
-| Package                                       | Purpose                                 | Status     |
-| --------------------------------------------- | --------------------------------------- | ---------- |
-| **[@agentiny/core](packages/core)**           | Core trigger-condition-action framework | Foundation |
-| **[@agentiny/utils](packages/utils)**         | Retry, timeout, and validation helpers  | Ready      |
-| **[@agentiny/openai](packages/openai)**       | OpenAI-backed agent actions             | Ready      |
-| **[@agentiny/anthropic](packages/anthropic)** | Anthropic-backed agent actions          | Ready      |
-| **[@agentiny/gemini](packages/gemini)**       | Google Gemini-backed agent actions      | Ready      |
+| Package                                       | Purpose                                                      | Version |
+| --------------------------------------------- | ------------------------------------------------------------ | ------- |
+| **[@agentiny/core](packages/core)**           | Zero-dependency trigger-condition-action reactive engine     | 0.11.0  |
+| **[@agentiny/gemini](packages/gemini)**       | Google Gemini adapter (`@google/genai`, tools, multimodal)   | 0.3.0   |
+| **[@agentiny/utils](packages/utils)**         | Abort-aware retry, timeout, and Zod/guard validation helpers | 0.2.0   |
+| **[@agentiny/openai](packages/openai)**       | OpenAI Chat Completions adapter                              | 0.2.0   |
+| **[@agentiny/anthropic](packages/anthropic)** | Anthropic Claude Messages adapter                            | 0.2.0   |
+
+## Why agenTiny?
+
+- **Zero dependencies in `@agentiny/core`** — no graph DSL, no worker server, no database required.
+- **In-process reactive primitives** — `when` (level or edge-triggered), `once`, `on` (signals & queued message payloads), `every`, `at`, `debounce`, `cooldown`, `settle()`, and `waitFor()`.
+- **First-class Gemini support** — structured output with automatic Zod type inference, streaming, tool/function calling, multimodal parts, thinking controls, and Google Search grounding on the official `@google/genai` SDK.
+- **Debuggable out of the box** — lifecycle `hooks`, `getTriggerStats()`, and `inspect()`.
 
 ## Quick Start
 
-### Install the core package
+### Install core + Gemini
 
 ```bash
-npm install @agentiny/core
+npm install @agentiny/core @agentiny/gemini @google/genai
 ```
 
-### Create an agent
+### Build a reactive Gemini agent
 
 ```typescript
 import { Agent } from '@agentiny/core';
+import { createGeminiAction, defineGeminiTool } from '@agentiny/gemini';
 
-interface AppState {
-  temperature: number;
-  alarm: boolean;
+interface SupportState {
+  reply?: string;
 }
 
-const agent = new Agent<AppState>({
-  initialState: { temperature: 0, alarm: false },
+const lookupOrder = defineGeminiTool({
+  name: 'lookupOrder',
+  description: 'Look up an order status by ID',
+  parameters: {
+    type: 'object',
+    properties: { orderId: { type: 'string' } },
+    required: ['orderId'],
+  },
+  execute: async ({ orderId }: { orderId: string }) => ({
+    orderId,
+    status: 'shipped',
+    eta: 'tomorrow',
+  }),
 });
 
-agent.when(
-  (state) => state.temperature > 30,
-  [(state) => (state.alarm = true), (state) => console.log('Alert!')],
-);
+const respond = createGeminiAction<SupportState, string, { question: string }>({
+  apiKey: process.env.GOOGLE_API_KEY,
+  prompt: (_state, ctx) => ctx?.payload?.question ?? '',
+  tools: [lookupOrder],
+  onResponse: (result, _state, ctx) => {
+    ctx?.updateState?.({ reply: result.text });
+  },
+});
 
-agent.when(
-  (state) => state.temperature <= 25,
-  [(state) => (state.alarm = false), (state) => console.log('Normal')],
-);
+const agent = new Agent<SupportState>({ initialState: {} });
+agent.on<{ question: string }>('support', [respond]);
 
 await agent.start();
-agent.setState({ temperature: 35 });
+agent.emitEvent('support', { question: 'Where is order #42?' });
 await agent.settle();
-agent.setState({ temperature: 20 });
-await agent.settle();
+console.log(agent.getState().reply);
 await agent.stop();
 ```
 
 ### Schedule actions on time
 
 `every(interval, ...)` fires repeatedly. The interval is either milliseconds or a
-duration string (`ms`, `s`, `m`, `h`). `at(time, ...)` fires at a wall-clock time
+duration string (`ms`, `s`, `m`, `h`, `d`). `at(time, ...)` fires at a wall-clock time
 in the host's local timezone — `"HH:MM"` (24h) or `"9:30pm"` / `"9:30 AM"` (12h);
 repeats daily, or pass `{ once: true }` for a single-shot.
 
@@ -81,39 +104,24 @@ agent.at('21:30', [sendDailyReport]);
 agent.at('00:00', [resetCounters], { once: true });
 ```
 
-### Add AI actions
-
-```typescript
-import { Agent } from '@agentiny/core';
-import { createOpenAIAction } from '@agentiny/openai';
-
-const aiAction = createOpenAIAction({
-  apiKey: process.env.OPENAI_API_KEY,
-  prompt: (state) => `Respond to: ${state.userInput}`,
-  onResponse: (result, state) => {
-    state.reply = result.text;
-  },
-});
-
-const agent = new Agent({ initialState: { userInput: '' } });
-agent.when((state) => state.userInput.length > 0, [aiAction]);
-```
-
 ## Core Concepts
 
-- **Triggers** decide when an agent should act, using state checks, named events, or wall-clock time.
+- **Triggers** decide when an agent should act — state checks (`when`/`once`, level or `'edge'`), named events (`on` + `emitEvent` with optional queued payloads), or schedules (`every`/`at`), with `delay`, `debounce`, `cooldown`, `priority`, and `maxFires`.
 - **Conditions** add extra guards before actions run.
-- **Actions** mutate state or perform side effects.
+- **Actions** receive `(state, ctx)` with `ctx.signal`, `ctx.payload`, `ctx.updateState`, `ctx.setState`, and `ctx.emitEvent`.
+- **Observability** via `hooks`, `getTriggerStats(id)`, and `inspect()`.
 - **`settle()`** waits for cascading trigger/action chains to finish.
 - **`waitFor(predicate)`** resolves with the state once a specific condition is met.
 
-## Documentation
+## Documentation & Examples
 
-- **[Core README](packages/core/README.md)** - Full core package documentation
-- **[Utils](packages/utils)** - Retry, timeout, and validation helpers
-- **[OpenAI](packages/openai)** - OpenAI integration
-- **[Anthropic](packages/anthropic)** - Anthropic integration
-- **[Gemini](packages/gemini)** - Google Gemini integration
+- **[Core README](packages/core/README.md)** — Full core package documentation
+- **[Gemini README](packages/gemini/README.md)** — Google Gemini adapter (tools, multimodal, thinking, grounding)
+- **[Utils README](packages/utils/README.md)** — Abort-aware retry, timeout, and validation helpers
+- **[OpenAI README](packages/openai/README.md)** — OpenAI integration
+- **[Anthropic README](packages/anthropic/README.md)** — Anthropic integration
+- **[CHANGELOG.md](CHANGELOG.md)** — Release history
+- **[examples/](examples)** — Runnable demos (`triggers-demo.mjs`, `gemini-pipeline.mjs`, `gemini-tools.mjs`)
 
 ## Development
 
@@ -148,4 +156,4 @@ package commands, editor setup, and dependency workflow.
 
 ## License
 
-MIT - See [LICENSE](packages/utils/LICENSE).
+MIT — See [LICENSE](LICENSE).

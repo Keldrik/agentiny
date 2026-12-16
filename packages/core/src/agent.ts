@@ -1,20 +1,28 @@
 import { State } from './state';
 import { evaluateConditions } from './conditions';
 import { executeActions } from './actions';
+import type { ExecuteActionsHooks } from './actions';
 import { AgentError } from './errors';
+import { validateTrigger } from './helpers';
 import type {
   AgentConfig,
+  AgentHooks,
+  AgentInspection,
   Trigger,
+  TriggerOptions,
+  TriggerStats,
   AgentStatus,
   ActionContext,
   ActionFn,
   ConditionFn,
+  LoggerFn,
+  StateUpdater,
   TriggerFn,
   WaitForPredicate,
 } from './types';
 import { AgentStatus as AgentStatusEnum } from './types';
 import type { AtOptions, EveryOptions, IntervalSpec } from './schedule';
-import { msUntil, nextOccurrence, parseInterval, parseTimeOfDay } from './schedule';
+import { msUntil, nextOccurrence, parseInterval, parseTimeOfDay, setLongTimeout } from './schedule';
 
 export { AgentError };
 
@@ -95,6 +103,10 @@ export class Agent<TState = unknown> {
   private _triggers: Map<string, Trigger<TState>>;
   private _status: AgentStatus;
   private _onError?: (error: Error) => void;
+  private _hooks?: AgentHooks<TState>;
+  private _logger?: LoggerFn;
+  private _maxEventQueueSize?: number;
+  private _onEventQueueOverflow?: (event: string, droppedPayload: unknown) => void;
   private _executionLoop: Promise<void> | null = null;
   private _shouldRun = false;
   /** True while a cycle is evaluating checks, conditions, or actions. */
@@ -122,11 +134,14 @@ export class Agent<TState = unknown> {
   private _initialState: TState | undefined;
   private _disabledTriggers: Set<string> = new Set<string>();
   private _triggerFireCount: Map<string, number> = new Map<string, number>();
+  private _triggerLastFiredAt: Map<string, number> = new Map<string, number>();
+  private _triggerPrevCheck: Map<string, boolean> = new Map<string, boolean>();
   private _sortedTriggersCache: Trigger<TState>[] | null = null;
-  private _scheduleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private _scheduleCancels = new Map<string, () => void>();
   private _scheduleControllers = new Map<string, ScheduleController>();
   private _delayWaiters = new Map<string, Set<DelayWaiter>>();
-  /** Trigger ids whose delay completed and are waiting to run actions on the loop. */
+  private _debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Trigger ids whose delay or debounce completed and are waiting to run actions on the loop. */
   private _pendingDelayedExecutions: string[] = [];
   private _abortController: AbortController | null = null;
 
@@ -141,6 +156,9 @@ export class Agent<TState = unknown> {
     this._triggers = new Map();
     this._status = AgentStatusEnum.Idle;
     this._onError = config.onError;
+    this._hooks = config.hooks;
+    this._logger = config.logger;
+    this._onEventQueueOverflow = config.onEventQueueOverflow;
     if (
       config.idleTimeout !== undefined &&
       (!Number.isFinite(config.idleTimeout) || config.idleTimeout <= 0)
@@ -159,11 +177,26 @@ export class Agent<TState = unknown> {
       });
     }
     this._maxCascadeDepth = config.maxCascadeDepth ?? DEFAULT_MAX_CASCADE_DEPTH;
+    if (
+      config.maxEventQueueSize !== undefined &&
+      (!Number.isInteger(config.maxEventQueueSize) || config.maxEventQueueSize <= 0)
+    ) {
+      throw new AgentError('maxEventQueueSize must be a positive integer', 'INVALID_ARGUMENT', {
+        maxEventQueueSize: config.maxEventQueueSize,
+      });
+    }
+    this._maxEventQueueSize = config.maxEventQueueSize;
     this._initialState = config.initialState;
 
     // Subscribe to state changes to trigger re-evaluation of triggers
-    this._state.subscribe(() => {
+    let prevState = initialState;
+    this._state.subscribe((nextState) => {
+      const prev = prevState;
+      prevState = nextState;
       this._stateChanged = true;
+      if (this._hooks?.onStateChange) {
+        this._invokeHook(() => this._hooks?.onStateChange?.(nextState, prev));
+      }
       // Resolve any waitFor() predicates immediately on setState/updateState so
       // they settle with zero latency and work even while idle or paused.
       this._checkWaitForResolvers();
@@ -196,14 +229,19 @@ export class Agent<TState = unknown> {
   /**
    * Merge a partial update into the current state.
    *
-   * Convenience wrapper for object state types. Equivalent to calling
-   * `setState({ ...getState(), ...partial })`. Only meaningful when TState is a
-   * plain object type — for primitive or array state, use setState() directly.
+   * Accepts either a partial object or a functional updater `(prev) => Partial<TState>`
+   * to avoid read-modify-write races. Only meaningful when TState is a plain object
+   * type — for primitive or array state, use setState() directly.
    *
-   * @param partial - Partial state to merge into current state
+   * @param partialOrUpdater - Partial state or updater function returning partial state
    */
-  updateState(partial: Partial<TState>): void {
-    this.setState({ ...this.getState(), ...partial });
+  updateState(partialOrUpdater: StateUpdater<TState>): void {
+    const current = this.getState();
+    const partial =
+      typeof partialOrUpdater === 'function'
+        ? (partialOrUpdater as (prev: TState) => Partial<TState>)(current)
+        : partialOrUpdater;
+    this.setState({ ...current, ...partial });
   }
 
   /**
@@ -248,57 +286,7 @@ export class Agent<TState = unknown> {
    * ```
    */
   addTrigger(trigger: Trigger<TState>): string {
-    // Validate id first — the duplicate check below keys on it.
-    if (typeof trigger.id !== 'string' || trigger.id.length === 0) {
-      throw new AgentError('Trigger id must be a non-empty string', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-      });
-    }
-    if (this._triggers.has(trigger.id)) {
-      throw new AgentError(`Trigger with id "${trigger.id}" already exists`, 'DUPLICATE_TRIGGER', {
-        triggerId: trigger.id,
-      });
-    }
-    if (typeof trigger.check !== 'function') {
-      throw new AgentError('Trigger check must be a function', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-      });
-    }
-    if (!Array.isArray(trigger.actions) || trigger.actions.some((a) => typeof a !== 'function')) {
-      throw new AgentError('Trigger actions must be an array of functions', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-      });
-    }
-    if (
-      trigger.conditions !== undefined &&
-      (!Array.isArray(trigger.conditions) ||
-        trigger.conditions.some((c) => typeof c !== 'function'))
-    ) {
-      throw new AgentError('Trigger conditions must be an array of functions', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-      });
-    }
-    if (trigger.delay !== undefined && (!Number.isFinite(trigger.delay) || trigger.delay < 0)) {
-      throw new AgentError('delay must be a non-negative finite number', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-        delay: trigger.delay,
-      });
-    }
-    if (trigger.priority !== undefined && !Number.isFinite(trigger.priority)) {
-      throw new AgentError('priority must be a finite number', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-        priority: trigger.priority,
-      });
-    }
-    if (
-      trigger.maxFires !== undefined &&
-      (!Number.isInteger(trigger.maxFires) || trigger.maxFires <= 0)
-    ) {
-      throw new AgentError('maxFires must be a positive integer', 'INVALID_ARGUMENT', {
-        triggerId: trigger.id,
-        maxFires: trigger.maxFires,
-      });
-    }
+    validateTrigger(trigger, this._triggers);
     this._triggers.set(trigger.id, trigger);
     this._invalidateSortedTriggers();
     if (this.isRunning()) {
@@ -347,11 +335,14 @@ export class Agent<TState = unknown> {
     this._triggers.delete(id);
     this._disabledTriggers.delete(id);
     this._triggerFireCount.delete(id);
+    this._triggerLastFiredAt.delete(id);
+    this._triggerPrevCheck.delete(id);
     this._invalidateSortedTriggers();
 
     this._stopScheduledTrigger(id, true);
     this._scheduleControllers.delete(id);
     this._cancelDelayWaiters(id);
+    this._cancelDebounceTimer(id);
     this._pendingDelayedExecutions = this._pendingDelayedExecutions.filter(
       (pendingId) => pendingId !== id,
     );
@@ -395,6 +386,7 @@ export class Agent<TState = unknown> {
     this._stopAllScheduledTriggers(true);
     this._scheduleControllers.clear();
     this._cancelAllDelayWaiters();
+    this._cancelAllDebounceTimers();
     this._pendingDelayedExecutions = [];
     this._pendingDelayPayload.clear();
     this._triggers.clear();
@@ -407,6 +399,8 @@ export class Agent<TState = unknown> {
     this._eventQueues.clear();
     this._disabledTriggers.clear();
     this._triggerFireCount.clear();
+    this._triggerLastFiredAt.clear();
+    this._triggerPrevCheck.clear();
     this._invalidateSortedTriggers();
   }
 
@@ -478,6 +472,61 @@ export class Agent<TState = unknown> {
    * @param clearTriggersOnReset - If true, also clears all triggers (default: false)
    * @throws {AgentError} If no initialState was provided to the constructor
    */
+  /**
+   * Get runtime statistics for a registered trigger, or undefined if not found.
+   */
+  getTriggerStats(id: string): TriggerStats | undefined {
+    const trigger = this._triggers.get(id);
+    if (!trigger) {
+      return undefined;
+    }
+    const lastFiredAt = this._triggerLastFiredAt.get(id) ?? null;
+    let cooldownRemainingMs = 0;
+    if (trigger.cooldown !== undefined && trigger.cooldown > 0 && lastFiredAt !== null) {
+      cooldownRemainingMs = Math.max(0, trigger.cooldown - (Date.now() - lastFiredAt));
+    }
+    return {
+      id,
+      disabled: this._disabledTriggers.has(id),
+      fireCount: this._triggerFireCount.get(id) ?? 0,
+      lastFiredAt,
+      pendingDelay: this._delayWaiters.has(id),
+      pendingDebounce: this._debounceTimers.has(id),
+      cooldownRemainingMs,
+    };
+  }
+
+  /**
+   * Return a point-in-time runtime inspection snapshot of the agent.
+   */
+  inspect(): AgentInspection {
+    const triggers: TriggerStats[] = [];
+    for (const id of this._triggers.keys()) {
+      const stats = this.getTriggerStats(id);
+      if (stats) {
+        triggers.push(stats);
+      }
+    }
+
+    const eventChannels: AgentInspection['eventChannels'] = {};
+    for (const [event, listeners] of this._eventTriggers.entries()) {
+      const mode = this._eventMode.get(event) ?? 'unassigned';
+      const queue = this._eventQueues.get(event);
+      eventChannels[event] = {
+        mode,
+        listeners: listeners.size,
+        queueLength: queue ? queue.items.length : 0,
+      };
+    }
+
+    return {
+      status: this._status,
+      triggerCount: this._triggers.size,
+      triggers,
+      eventChannels,
+    };
+  }
+
   reset(clearTriggersOnReset = false): void {
     if (this._initialState === undefined) {
       throw new AgentError(
@@ -486,6 +535,7 @@ export class Agent<TState = unknown> {
         { currentStatus: this._status },
       );
     }
+    this._triggerPrevCheck.clear();
     this.setState(this._initialState);
     if (clearTriggersOnReset) {
       this.clearTriggers();
@@ -607,6 +657,7 @@ export class Agent<TState = unknown> {
     // Cancel any pending scheduled timers so they don't fire post-stop
     this._stopAllScheduledTriggers(true);
     this._cancelAllDelayWaiters();
+    this._cancelAllDebounceTimers();
     this._pendingDelayedExecutions = [];
     this._pendingDelayPayload.clear();
 
@@ -717,6 +768,7 @@ export class Agent<TState = unknown> {
     this._shouldRun = false;
     this._abortCurrentRun();
     this._cancelAllDelayWaiters();
+    this._cancelAllDebounceTimers();
     this._pendingDelayedExecutions = [];
     this._pendingDelayPayload.clear();
 
@@ -960,10 +1012,14 @@ export class Agent<TState = unknown> {
   }
 
   /**
-   * True when a delay is open or delayed actions are queued to run on the loop.
+   * True when a delay or debounce is open, or delayed actions are queued to run on the loop.
    */
   private _hasPendingDelayedWork(): boolean {
-    return this._delayWaiters.size > 0 || this._pendingDelayedExecutions.length > 0;
+    return (
+      this._delayWaiters.size > 0 ||
+      this._debounceTimers.size > 0 ||
+      this._pendingDelayedExecutions.length > 0
+    );
   }
 
   /**
@@ -975,16 +1031,41 @@ export class Agent<TState = unknown> {
     }
   }
 
+  private _invokeHook(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (this._onError) {
+        this._onError(err);
+      } else if (this._logger) {
+        this._logger(err);
+      } else {
+        console.error('Error in agent hook:', err);
+      }
+    }
+  }
+
   private _buildActionContext(
     triggerId: string,
     delivery?: { payload: unknown },
-  ): ActionContext | undefined {
+  ): ActionContext<unknown, TState> | undefined {
     if (!this._abortController) {
       return undefined;
     }
-    const ctx: ActionContext = {
+    const ctx: ActionContext<unknown, TState> = {
       signal: this._abortController.signal,
       triggerId,
+      getState: () => this.getState(),
+      setState: (newState: TState) => this.setState(newState),
+      updateState: (update: StateUpdater<TState>) => this.updateState(update),
+      emitEvent: <TEventPayload = unknown>(event: string, ...args: [TEventPayload] | []) => {
+        if (args.length > 0) {
+          this.emitEvent(event, args[0]);
+        } else {
+          this.emitEvent(event);
+        }
+      },
     };
     if (delivery) {
       ctx.payload = delivery.payload;
@@ -1299,9 +1380,30 @@ export class Agent<TState = unknown> {
       const checkResult = await Promise.resolve(
         ctx !== undefined ? trigger.check(state, ctx) : trigger.check(state),
       );
+      const matched = Boolean(checkResult);
 
-      if (!checkResult || !this._shouldRun) {
+      if (this._hooks?.onTriggerCheck) {
+        this._invokeHook(() => this._hooks?.onTriggerCheck?.({ triggerId: trigger.id, matched }));
+      }
+
+      if (!matched) {
+        if (trigger.fireOn === 'edge') {
+          this._triggerPrevCheck.set(trigger.id, false);
+        }
+        if (this._debounceTimers.has(trigger.id)) {
+          this._cancelDebounceTimer(trigger.id);
+          this._pendingDelayPayload.delete(trigger.id);
+        }
         return; // Trigger check failed, nothing to do
+      }
+
+      if (!this._shouldRun) {
+        return;
+      }
+
+      // Edge-triggered mode: fire only on false -> true transitions.
+      if (trigger.fireOn === 'edge' && this._triggerPrevCheck.get(trigger.id) === true) {
+        return;
       }
 
       // Evaluate conditions (if any)
@@ -1316,6 +1418,14 @@ export class Agent<TState = unknown> {
       }
 
       if (!conditionResult.passed) {
+        if (this._hooks?.onConditionFail) {
+          this._invokeHook(() =>
+            this._hooks?.onConditionFail?.({
+              triggerId: trigger.id,
+              errors: conditionResult.errors,
+            }),
+          );
+        }
         return; // Conditions failed, don't execute actions
       }
 
@@ -1323,10 +1433,32 @@ export class Agent<TState = unknown> {
         return;
       }
 
+      // Cooldown guard: skip firing while within cooldown window.
+      if (trigger.cooldown !== undefined && trigger.cooldown > 0) {
+        const lastFiredAt = this._triggerLastFiredAt.get(trigger.id);
+        if (lastFiredAt !== undefined && Date.now() - lastFiredAt < trigger.cooldown) {
+          return;
+        }
+      }
+
+      // Latch edge state now that check, conditions, and cooldown have passed.
+      if (trigger.fireOn === 'edge') {
+        this._triggerPrevCheck.set(trigger.id, true);
+      }
+
       // Consume any pending event emission for this trigger now that we have
-      // committed to firing. Until this point a failing condition would have
-      // left the emission pending for a future cycle.
+      // committed to firing. Until this point a failing condition or cooldown
+      // would have left the emission pending for a future cycle.
       this._eventTriggerConsumers.get(trigger.id)?.();
+
+      // Trailing-edge debounce: reset timer on each matching pass.
+      if (trigger.debounce !== undefined && trigger.debounce > 0) {
+        if (delivery) {
+          this._pendingDelayPayload.set(trigger.id, delivery);
+        }
+        this._scheduleDebounce(trigger.id, trigger.debounce);
+        return;
+      }
 
       // Non-blocking delay: schedule and return so other triggers can evaluate.
       // Snapshot the peeked payload first. The cursor has already moved, so the
@@ -1356,7 +1488,10 @@ export class Agent<TState = unknown> {
    * Execute a trigger's actions with a fresh state snapshot and handle
    * one-shot / maxFires bookkeeping.
    */
-  private async _runTriggerActions(trigger: Trigger<TState>, ctx?: ActionContext): Promise<void> {
+  private async _runTriggerActions(
+    trigger: Trigger<TState>,
+    ctx?: ActionContext<unknown, TState>,
+  ): Promise<void> {
     try {
       if (
         !this._shouldRun ||
@@ -1374,7 +1509,28 @@ export class Agent<TState = unknown> {
       const delayDelivery = this._pendingDelayPayload.get(trigger.id);
       this._pendingDelayPayload.delete(trigger.id);
       const actionCtx = ctx ?? this._buildActionContext(trigger.id, delayDelivery);
-      const errors = await executeActions(trigger.actions, state, actionCtx);
+
+      const fireCount = (this._triggerFireCount.get(trigger.id) ?? 0) + 1;
+      this._triggerFireCount.set(trigger.id, fireCount);
+      this._triggerLastFiredAt.set(trigger.id, Date.now());
+
+      if (this._hooks?.onTriggerFire) {
+        this._invokeHook(() => this._hooks?.onTriggerFire?.({ triggerId: trigger.id, fireCount }));
+      }
+
+      const actionHooks: ExecuteActionsHooks | undefined =
+        this._hooks?.onActionStart || this._hooks?.onActionEnd
+          ? {
+              onActionStart: this._hooks.onActionStart
+                ? (info) => this._invokeHook(() => this._hooks?.onActionStart?.(info))
+                : undefined,
+              onActionEnd: this._hooks.onActionEnd
+                ? (info) => this._invokeHook(() => this._hooks?.onActionEnd?.(info))
+                : undefined,
+            }
+          : undefined;
+
+      const errors = await executeActions(trigger.actions, state, actionCtx, actionHooks);
 
       // Report any errors from action execution
       if (errors.length > 0 && this._onError) {
@@ -1393,9 +1549,7 @@ export class Agent<TState = unknown> {
 
       // Handle maxFires limit — skip if repeat: false already removed the trigger
       if (trigger.maxFires !== undefined && this._triggers.has(trigger.id)) {
-        const count = (this._triggerFireCount.get(trigger.id) ?? 0) + 1;
-        this._triggerFireCount.set(trigger.id, count);
-        if (count >= trigger.maxFires) {
+        if (fireCount >= trigger.maxFires) {
           this.removeTrigger(trigger.id);
         }
       }
@@ -1408,6 +1562,43 @@ export class Agent<TState = unknown> {
         }
       }
     }
+  }
+
+  /**
+   * Schedule or reset a trailing-edge debounce timer for a trigger.
+   */
+  private _scheduleDebounce(triggerId: string, debounceMs: number): void {
+    this._cancelDebounceTimer(triggerId);
+    const timer = setTimeout(() => {
+      this._debounceTimers.delete(triggerId);
+      if (!this._shouldRun || !this._triggers.has(triggerId)) {
+        this._pendingDelayPayload.delete(triggerId);
+        return;
+      }
+      if (!this._pendingDelayedExecutions.includes(triggerId)) {
+        this._pendingDelayedExecutions.push(triggerId);
+      }
+      if (this._eventTriggerPeeks.get(triggerId)?.()) {
+        this._stateChanged = true;
+      }
+      this._wake();
+    }, debounceMs);
+    this._debounceTimers.set(triggerId, timer);
+  }
+
+  private _cancelDebounceTimer(triggerId: string): void {
+    const timer = this._debounceTimers.get(triggerId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this._debounceTimers.delete(triggerId);
+    }
+  }
+
+  private _cancelAllDebounceTimers(): void {
+    for (const timer of this._debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this._debounceTimers.clear();
   }
 
   /**
@@ -1489,10 +1680,10 @@ export class Agent<TState = unknown> {
       controller.stop(clearReady);
       return;
     }
-    const timer = this._scheduleTimers.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      this._scheduleTimers.delete(id);
+    const cancel = this._scheduleCancels.get(id);
+    if (cancel) {
+      cancel();
+      this._scheduleCancels.delete(id);
     }
   }
 
@@ -1500,7 +1691,10 @@ export class Agent<TState = unknown> {
     for (const controller of this._scheduleControllers.values()) {
       controller.stop(clearReady);
     }
-    this._scheduleTimers.clear();
+    for (const cancel of this._scheduleCancels.values()) {
+      cancel();
+    }
+    this._scheduleCancels.clear();
   }
 
   private _removeDelayWaiter(triggerId: string, waiter: DelayWaiter): void {
@@ -1617,6 +1811,21 @@ export class Agent<TState = unknown> {
       }
     }
     queue.items.push(payload);
+    if (this._maxEventQueueSize !== undefined && queue.items.length > this._maxEventQueueSize) {
+      const overflow = queue.items.length - this._maxEventQueueSize;
+      const dropped = queue.items.splice(0, overflow);
+      queue.base += overflow;
+      for (const [id, cursor] of queue.cursors.entries()) {
+        if (cursor < queue.base) {
+          queue.cursors.set(id, queue.base);
+        }
+      }
+      if (this._onEventQueueOverflow) {
+        for (const item of dropped) {
+          this._invokeHook(() => this._onEventQueueOverflow?.(event, item));
+        }
+      }
+    }
     this._stateChanged = true;
     this._wake();
   }
@@ -1651,32 +1860,42 @@ export class Agent<TState = unknown> {
    */
   on<TPayload = unknown>(
     event: string,
+    actions: readonly ActionFn<TState, TPayload>[],
+    repeatOrOptions?: boolean | TriggerOptions,
+  ): string;
+  on<TPayload = unknown>(
+    event: string,
+    conditions: readonly ConditionFn<TState, TPayload>[],
+    actions: readonly ActionFn<TState, TPayload>[],
+    repeatOrOptions?: boolean | TriggerOptions,
+  ): string;
+  on<TPayload = unknown>(
+    event: string,
     actionsOrConditions:
       | readonly ActionFn<TState, TPayload>[]
       | readonly ConditionFn<TState, TPayload>[],
-    actionsOrRepeat?: readonly ActionFn<TState, TPayload>[] | boolean,
-    repeatOptional?: boolean,
+    actionsOrRepeatOrOptions?: readonly ActionFn<TState, TPayload>[] | boolean | TriggerOptions,
+    repeatOrOptionsOptional?: boolean | TriggerOptions,
   ): string {
-    const triggerId = this._generateTriggerId();
-
-    // Determine overload: on(event, actions) or on(event, conditions, actions, repeat?)
+    // Determine overload: on(event, actions, repeatOrOptions?) or on(event, conditions, actions, repeatOrOptions?)
     let conditions: readonly ConditionFn<TState>[] | undefined;
     let actions: readonly ActionFn<TState>[];
-    let repeat = true;
+    let repeatOrOptions: boolean | TriggerOptions | undefined;
 
-    if (actionsOrRepeat === undefined || typeof actionsOrRepeat === 'boolean') {
-      // Overload: on(event, actions, repeat?)
-
-      actions = actionsOrConditions as readonly ActionFn<TState>[];
-      repeat = typeof actionsOrRepeat === 'boolean' ? actionsOrRepeat : true;
-    } else {
-      // Overload: on(event, conditions, actions, repeat?)
-
+    if (Array.isArray(actionsOrRepeatOrOptions)) {
       conditions = actionsOrConditions as readonly ConditionFn<TState>[];
-
-      actions = actionsOrRepeat as readonly ActionFn<TState>[];
-      repeat = repeatOptional ?? true;
+      actions = actionsOrRepeatOrOptions as readonly ActionFn<TState>[];
+      repeatOrOptions = repeatOrOptionsOptional;
+    } else {
+      actions = actionsOrConditions as readonly ActionFn<TState>[];
+      repeatOrOptions = actionsOrRepeatOrOptions as boolean | TriggerOptions | undefined;
     }
+
+    const options: TriggerOptions | undefined =
+      typeof repeatOrOptions === 'object' && repeatOrOptions !== null ? repeatOrOptions : undefined;
+    const repeat =
+      typeof repeatOrOptions === 'boolean' ? repeatOrOptions : (options?.repeat ?? true);
+    const triggerId = options?.id ?? this._generateTriggerId();
 
     // The channel is chosen by the first emit, so the check and consumer read
     // the live mode. A message listener consumes one queued payload per pass.
@@ -1712,6 +1931,12 @@ export class Agent<TState = unknown> {
       conditions: conditions as readonly ConditionFn<TState>[] | undefined,
       actions: actions as readonly ActionFn<TState>[],
       repeat,
+      delay: options?.delay,
+      debounce: options?.debounce,
+      cooldown: options?.cooldown,
+      maxFires: options?.maxFires,
+      priority: options?.priority,
+      fireOn: options?.fireOn,
     };
 
     this._eventTriggerPeeks.set(triggerId, () => {
@@ -1956,30 +2181,47 @@ export class Agent<TState = unknown> {
    */
   when(
     check: TriggerFn<TState>,
+    actions: readonly ActionFn<TState>[],
+    options?: TriggerOptions,
+  ): string;
+  when(
+    check: TriggerFn<TState>,
+    conditions: readonly ConditionFn<TState>[],
+    actions: readonly ActionFn<TState>[],
+    options?: TriggerOptions,
+  ): string;
+  when(
+    check: TriggerFn<TState>,
     actionsOrConditions: readonly ActionFn<TState>[] | readonly ConditionFn<TState>[],
-    actionsOptional?: readonly ActionFn<TState>[],
+    actionsOrOptions?: readonly ActionFn<TState>[] | TriggerOptions,
+    optionsOptional?: TriggerOptions,
   ): string {
-    const triggerId = this._generateTriggerId();
-
-    // Determine overload: when(check, actions) or when(check, conditions, actions)
     let conditions: readonly ConditionFn<TState>[] | undefined;
     let actions: readonly ActionFn<TState>[];
+    let options: TriggerOptions | undefined;
 
-    if (actionsOptional === undefined) {
-      // Overload: when(check, actions)
-      actions = actionsOrConditions as readonly ActionFn<TState>[];
-    } else {
-      // Overload: when(check, conditions, actions)
+    if (Array.isArray(actionsOrOptions)) {
       conditions = actionsOrConditions as readonly ConditionFn<TState>[];
-      actions = actionsOptional;
+      actions = actionsOrOptions as readonly ActionFn<TState>[];
+      options = optionsOptional;
+    } else {
+      actions = actionsOrConditions as readonly ActionFn<TState>[];
+      options = actionsOrOptions as TriggerOptions | undefined;
     }
 
+    const triggerId = options?.id ?? this._generateTriggerId();
     const trigger: Trigger<TState> = {
       id: triggerId,
       check,
       conditions,
       actions,
-      repeat: true,
+      repeat: options?.repeat ?? true,
+      delay: options?.delay,
+      debounce: options?.debounce,
+      cooldown: options?.cooldown,
+      maxFires: options?.maxFires,
+      priority: options?.priority,
+      fireOn: options?.fireOn,
     };
 
     this.addTrigger(trigger);
@@ -2017,30 +2259,47 @@ export class Agent<TState = unknown> {
    */
   once(
     check: TriggerFn<TState>,
+    actions: readonly ActionFn<TState>[],
+    options?: Omit<TriggerOptions, 'repeat'>,
+  ): string;
+  once(
+    check: TriggerFn<TState>,
+    conditions: readonly ConditionFn<TState>[],
+    actions: readonly ActionFn<TState>[],
+    options?: Omit<TriggerOptions, 'repeat'>,
+  ): string;
+  once(
+    check: TriggerFn<TState>,
     actionsOrConditions: readonly ActionFn<TState>[] | readonly ConditionFn<TState>[],
-    actionsOptional?: readonly ActionFn<TState>[],
+    actionsOrOptions?: readonly ActionFn<TState>[] | Omit<TriggerOptions, 'repeat'>,
+    optionsOptional?: Omit<TriggerOptions, 'repeat'>,
   ): string {
-    const triggerId = this._generateTriggerId();
-
-    // Determine overload: once(check, actions) or once(check, conditions, actions)
     let conditions: readonly ConditionFn<TState>[] | undefined;
     let actions: readonly ActionFn<TState>[];
+    let options: Omit<TriggerOptions, 'repeat'> | undefined;
 
-    if (actionsOptional === undefined) {
-      // Overload: once(check, actions)
-      actions = actionsOrConditions as readonly ActionFn<TState>[];
-    } else {
-      // Overload: once(check, conditions, actions)
+    if (Array.isArray(actionsOrOptions)) {
       conditions = actionsOrConditions as readonly ConditionFn<TState>[];
-      actions = actionsOptional;
+      actions = actionsOrOptions as readonly ActionFn<TState>[];
+      options = optionsOptional;
+    } else {
+      actions = actionsOrConditions as readonly ActionFn<TState>[];
+      options = actionsOrOptions as Omit<TriggerOptions, 'repeat'> | undefined;
     }
 
+    const triggerId = options?.id ?? this._generateTriggerId();
     const trigger: Trigger<TState> = {
       id: triggerId,
       check,
       conditions,
       actions,
       repeat: false,
+      delay: options?.delay,
+      debounce: options?.debounce,
+      cooldown: options?.cooldown,
+      maxFires: options?.maxFires,
+      priority: options?.priority,
+      fireOn: options?.fireOn,
     };
 
     this.addTrigger(trigger);
@@ -2068,6 +2327,13 @@ export class Agent<TState = unknown> {
    * agent.at('00:00', [resetCounters], { once: true });
    * ```
    */
+  at(time: string, actions: readonly ActionFn<TState>[], options?: AtOptions): string;
+  at(
+    time: string,
+    conditions: readonly ConditionFn<TState>[],
+    actions: readonly ActionFn<TState>[],
+    options?: AtOptions,
+  ): string;
   at(
     time: string,
     actionsOrConditions: readonly ActionFn<TState>[] | readonly ConditionFn<TState>[],
@@ -2092,7 +2358,7 @@ export class Agent<TState = unknown> {
     }
 
     const once = options?.once === true;
-    const triggerId = this._generateTriggerId();
+    const triggerId = options?.id ?? this._generateTriggerId();
     let ready = false;
 
     const check: TriggerFn<TState> = (): boolean => {
@@ -2104,10 +2370,10 @@ export class Agent<TState = unknown> {
     };
 
     const stop = (clearReady: boolean): void => {
-      const timer = this._scheduleTimers.get(triggerId);
-      if (timer) {
-        clearTimeout(timer);
-        this._scheduleTimers.delete(triggerId);
+      const cancel = this._scheduleCancels.get(triggerId);
+      if (cancel) {
+        cancel();
+        this._scheduleCancels.delete(triggerId);
       }
       if (clearReady) {
         ready = false;
@@ -2118,12 +2384,12 @@ export class Agent<TState = unknown> {
       if (!this._triggers.has(triggerId)) {
         return;
       }
-      if (this._scheduleTimers.has(triggerId)) {
+      if (this._scheduleCancels.has(triggerId)) {
         return;
       }
       const ms = msUntil(nextOccurrence(timeOfDay));
-      const timer = setTimeout(() => {
-        this._scheduleTimers.delete(triggerId);
+      const cancel = setLongTimeout(() => {
+        this._scheduleCancels.delete(triggerId);
         if (!this._triggers.has(triggerId)) {
           return;
         }
@@ -2134,7 +2400,7 @@ export class Agent<TState = unknown> {
           scheduleNext();
         }
       }, ms);
-      this._scheduleTimers.set(triggerId, timer);
+      this._scheduleCancels.set(triggerId, cancel);
     };
 
     this.addTrigger({
@@ -2145,6 +2411,7 @@ export class Agent<TState = unknown> {
       repeat: !once,
       priority: options?.priority,
       maxFires: options?.maxFires,
+      cooldown: options?.cooldown,
     });
     this._scheduleControllers.set(triggerId, { start: scheduleNext, stop });
     if (this.isRunning() || this.isPaused()) {
@@ -2174,6 +2441,17 @@ export class Agent<TState = unknown> {
    */
   every(
     interval: IntervalSpec,
+    actions: readonly ActionFn<TState>[],
+    options?: EveryOptions,
+  ): string;
+  every(
+    interval: IntervalSpec,
+    conditions: readonly ConditionFn<TState>[],
+    actions: readonly ActionFn<TState>[],
+    options?: EveryOptions,
+  ): string;
+  every(
+    interval: IntervalSpec,
     actionsOrConditions: readonly ActionFn<TState>[] | readonly ConditionFn<TState>[],
     actionsOrOptions?: readonly ActionFn<TState>[] | EveryOptions,
     optionsOptional?: EveryOptions,
@@ -2195,7 +2473,7 @@ export class Agent<TState = unknown> {
       options = actionsOrOptions as EveryOptions | undefined;
     }
 
-    const triggerId = this._generateTriggerId();
+    const triggerId = options?.id ?? this._generateTriggerId();
     let ready = false;
 
     const check: TriggerFn<TState> = (): boolean => {
@@ -2207,10 +2485,10 @@ export class Agent<TState = unknown> {
     };
 
     const stop = (clearReady: boolean): void => {
-      const timer = this._scheduleTimers.get(triggerId);
-      if (timer) {
-        clearTimeout(timer);
-        this._scheduleTimers.delete(triggerId);
+      const cancel = this._scheduleCancels.get(triggerId);
+      if (cancel) {
+        cancel();
+        this._scheduleCancels.delete(triggerId);
       }
       if (clearReady) {
         ready = false;
@@ -2221,11 +2499,11 @@ export class Agent<TState = unknown> {
       if (!this._triggers.has(triggerId)) {
         return;
       }
-      if (this._scheduleTimers.has(triggerId)) {
+      if (this._scheduleCancels.has(triggerId)) {
         return;
       }
-      const timer = setTimeout(() => {
-        this._scheduleTimers.delete(triggerId);
+      const cancel = setLongTimeout(() => {
+        this._scheduleCancels.delete(triggerId);
         if (!this._triggers.has(triggerId)) {
           return;
         }
@@ -2234,7 +2512,7 @@ export class Agent<TState = unknown> {
         this._wake();
         scheduleNext();
       }, intervalMs);
-      this._scheduleTimers.set(triggerId, timer);
+      this._scheduleCancels.set(triggerId, cancel);
     };
 
     this.addTrigger({
@@ -2245,6 +2523,7 @@ export class Agent<TState = unknown> {
       repeat: true,
       priority: options?.priority,
       maxFires: options?.maxFires,
+      cooldown: options?.cooldown,
     });
     this._scheduleControllers.set(triggerId, { start: scheduleNext, stop });
     if (this.isRunning() || this.isPaused()) {

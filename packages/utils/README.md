@@ -71,9 +71,15 @@ const action = withRetry(
 
 #### Options
 
-- **attempts** (number, required) - Total number of attempts (including first try)
+- **attempts** (number, required) - Total number of attempts (including first try, positive integer)
 - **backoff** (string, optional) - Backoff strategy: `'linear'` or `'exponential'` (default: `'exponential'`)
 - **delay** (number, optional) - Initial delay in milliseconds (default: 1000)
+- **maxDelay** (number, optional) - Upper cap on retry delay in milliseconds
+- **jitter** (boolean, optional) - Apply full jitter (`[0, delay]`) to spread out retries (default: `false`)
+- **retryIf** (function, optional) - `(error, attempt) => boolean` predicate to skip retrying non-transient errors (e.g. HTTP 400)
+- **onRetry** (function, optional) - `(error, attempt, delayMs) => void` hook called before each backoff sleep
+
+`withRetry` forwards `ActionContext` (`ctx`) to the wrapped action and respects `ctx.signal`: aborted actions are never retried, and backoff sleeps reject immediately on `agent.stop()` / `agent.pause()`.
 
 #### Backoff Calculation
 
@@ -112,7 +118,7 @@ agent.addTrigger({
 
 ### Timeout
 
-Wraps an action with a timeout constraint. Rejects with an error if the action exceeds the specified duration.
+Wraps an action with a timeout constraint. Rejects with `TimeoutError` if the action exceeds the specified duration, clears its timer on completion, and forwards a derived `AbortSignal` (via `AbortSignal.any`) so cooperative actions like LLM calls cancel in-flight requests.
 
 ```typescript
 import { withTimeout } from '@agentiny/utils';
@@ -401,11 +407,8 @@ const agent = new Agent({
 
 ## Peer Dependencies
 
-- **@agentiny/core** - Required for `ActionFn` type and agent integration
-
-## Optional Dependencies
-
-- **zod** - Required only if using `withSchema` for schema-based validation
+- **@agentiny/core** `>=0.10.0 <1.0.0` - Required for `ActionFn` and `ActionContext`
+- **zod** `^3.25 || ^4.0` (optional) - Required only if using `withSchema` for schema-based validation (supports both Zod v3 and Zod v4)
 
 ## License
 

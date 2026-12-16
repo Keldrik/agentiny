@@ -21,6 +21,12 @@ export type {
   ConditionFn,
   ActionFn,
   ActionContext,
+  StateUpdater,
+  TriggerFireMode,
+  TriggerOptions,
+  AgentHooks,
+  TriggerStats,
+  AgentInspection,
   AgentConfig,
   Trigger,
   LoggerFn,
@@ -31,6 +37,14 @@ export { State } from './state';
 export { AgentStatus } from './types';
 export { evaluateConditions } from './conditions';
 export { executeActions } from './actions';
+export type { ExecuteActionsHooks } from './actions';
 export type { ConditionResult } from './conditions';
-export { parseTimeOfDay, parseInterval, nextOccurrence, msUntil } from './schedule';
+export {
+  MAX_TIMEOUT_MS,
+  parseTimeOfDay,
+  parseInterval,
+  nextOccurrence,
+  msUntil,
+  setLongTimeout,
+} from './schedule';
 export type { TimeOfDay, IntervalSpec, AtOptions, EveryOptions } from './schedule';

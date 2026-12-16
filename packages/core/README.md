@@ -76,14 +76,20 @@ agent.addTrigger({
 
 Actions receive the live state object. If you mutate it directly, later triggers
 in the same evaluation pass can see that mutation. If you need to schedule a new
-evaluation pass, call `setState()` or `updateState()`.
+evaluation pass (for example, to wake higher-priority or earlier-registered
+triggers), call `ctx?.updateState(...)` / `ctx?.setState(...)` or
+`agent.updateState(...)`.
 
 Actions may also accept an optional second `ActionContext` argument:
 
 ```typescript
 async (state, ctx) => {
   // ctx.signal is aborted when the agent is stopped or paused
-  await fetch(url, { signal: ctx?.signal });
+  const res = await fetch(url, { signal: ctx?.signal });
+  const data = await res.json();
+  // Schedule a fresh evaluation pass without closing over `agent`
+  ctx?.updateState?.({ data });
+  ctx?.emitEvent?.('loaded', data);
 };
 ```
 
@@ -124,16 +130,60 @@ snapshot). At most one delay is pending per trigger.
 
 ### Partial State Updates
 
-Use `updateState()` for object state.
+Use `updateState()` for object state. It accepts either a partial object or a
+functional updater `(prev) => Partial<TState>` to avoid read-modify-write races:
 
 ```typescript
-agent.updateState({ count: agent.getState().count + 1 });
+agent.updateState({ count: 1 });
+agent.updateState((prev) => ({ count: prev.count + 1 }));
 ```
 
 Use `setState()` when replacing the whole state value.
 
 ```typescript
 agent.setState({ count: 0, message: undefined });
+```
+
+### Edge-Triggered Rules, Debounce, and Cooldown
+
+By default, state triggers are **level-triggered** (`fireOn: 'level'`): they fire
+on every evaluation pass while `check(state)` stays true. For triggers that call
+external APIs or LLMs, use `fireOn: 'edge'` (fires only on `false -> true`
+transitions), `debounce` (trailing-edge reset on rapid changes), or `cooldown`
+(minimum gap between consecutive fires):
+
+```typescript
+// Fires once each time temperature crosses above 30
+agent.when((s) => s.temperature > 30, [sendAlert], { fireOn: 'edge' });
+
+// Wait for 300ms of quiet before running search
+agent.when((s) => s.query.length > 2, [runSearch], { debounce: 300 });
+
+// Fire at most once every 5 seconds
+agent.when((s) => s.dirty, [syncToServer], { cooldown: 5_000 });
+```
+
+`delay` and `debounce` are mutually exclusive on the same trigger.
+
+### Observability Hooks & Inspection
+
+Pass `hooks` to `new Agent({ ... })` to trace state transitions, checks,
+condition failures, trigger fires, and per-action timing. Hook errors are caught
+and routed to `onError` (or `logger`) so observability never breaks execution.
+
+```typescript
+const agent = new Agent({
+  initialState: { count: 0 },
+  hooks: {
+    onStateChange: (next, prev) => console.log('state', prev, '->', next),
+    onTriggerFire: ({ triggerId, fireCount }) => console.log('fired', triggerId, fireCount),
+    onActionEnd: ({ triggerId, actionIndex, durationMs, error }) =>
+      console.log('action', triggerId, actionIndex, `${durationMs}ms`, error?.message ?? 'ok'),
+  },
+});
+
+const stats = agent.getTriggerStats('my-trigger');
+const snapshot = agent.inspect();
 ```
 
 ### One-Time Triggers
@@ -219,7 +269,8 @@ rejects the returned promise; invalid arguments throw synchronously.
 ### Time-Based Triggers
 
 `every(interval, ...)` fires repeatedly on a fixed interval. The interval is
-either milliseconds or a duration string (`ms`, `s`, `m`, `h`).
+either milliseconds or a duration string (`ms`, `s`, `m`, `h`, `d`).
+Intervals longer than 24.8 days are safely chunked across `setTimeout` calls.
 Timers start when the agent is running. If a schedule is registered while idle
 or stopped, it begins on the next `start()`.
 
@@ -325,8 +376,10 @@ new Agent<TState>(config?: AgentConfig<TState>)
 
 - `getState(): TState`
 - `setState(newState: TState): void`
-- `updateState(partial: Partial<TState>): void`
+- `updateState(partialOrUpdater: StateUpdater<TState>): void`
 - `subscribe(callback): () => void`
+- `getTriggerStats(id): TriggerStats | undefined`
+- `inspect(): AgentInspection`
 
 ### Lifecycle
 
@@ -368,12 +421,12 @@ stopped -> running
 
 ### Convenience Methods
 
-- `when(check, actions): string`
-- `when(check, conditions, actions): string`
-- `once(check, actions): string`
-- `once(check, conditions, actions): string`
-- `on(event, actions, repeat?): string`
-- `on(event, conditions, actions, repeat?): string`
+- `when(check, actions, options?): string`
+- `when(check, conditions, actions, options?): string`
+- `once(check, actions, options?): string`
+- `once(check, conditions, actions, options?): string`
+- `on(event, actions, repeatOrOptions?): string`
+- `on(event, conditions, actions, repeatOrOptions?): string`
 - `at(time, actions, options?): string`
 - `at(time, conditions, actions, options?): string`
 - `every(interval, actions, options?): string`
@@ -396,16 +449,21 @@ type ConditionFn<TState, TPayload = unknown> = (
   ctx?: ActionContext<TPayload>,
 ) => boolean | Promise<boolean>;
 
-interface ActionContext<TPayload = unknown> {
+interface ActionContext<TPayload = unknown, TState = unknown> {
   signal: AbortSignal;
   triggerId: string;
   /** Present only for a message-channel delivery. The value may be `undefined`. */
   payload?: TPayload;
+  /** Populated by Agent so actions can read/update state or emit events without closing over the agent. */
+  getState?(): TState;
+  setState?(newState: TState): void;
+  updateState?(update: StateUpdater<TState>): void;
+  emitEvent?<TEventPayload = unknown>(event: string, ...args: [TEventPayload] | []): void;
 }
 
 type ActionFn<TState, TPayload = unknown> = (
   state: TState,
-  ctx?: ActionContext<TPayload>,
+  ctx?: ActionContext<TPayload, TState>,
 ) => void | Promise<void>;
 
 interface AgentConfig<TState> {
@@ -416,6 +474,9 @@ interface AgentConfig<TState> {
   /** @default 1000 — breaks unbounded setState cascades */
   maxCascadeDepth?: number;
   logger?: (error: unknown) => void;
+  hooks?: AgentHooks<TState>;
+  maxEventQueueSize?: number;
+  onEventQueueOverflow?: (event: string, droppedPayload: unknown) => void;
 }
 
 interface Trigger<TState> {
@@ -425,6 +486,9 @@ interface Trigger<TState> {
   actions: readonly ActionFn<TState>[];
   repeat?: boolean;
   delay?: number;
+  debounce?: number;
+  cooldown?: number;
+  fireOn?: 'level' | 'edge';
   maxFires?: number;
   priority?: number;
 }

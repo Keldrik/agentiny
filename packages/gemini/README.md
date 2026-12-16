@@ -88,46 +88,55 @@ agent.setState({ data: 'What is Gemini?' });
 
 ## API
 
-### `createGeminiAction<TState, TParsed>(options)`
+### `createGeminiAction<TState, TParsed, TPayload>(options)`
 
-Creates an `ActionFn<TState>` that calls Gemini `models.generateContent`.
+Creates an `ActionFn<TState, TPayload>` that calls Gemini `models.generateContent` (or `generateContentStream` when `onDelta` is set).
 
-The client is created once in the factory (or taken from `options.client`) and reused. When the agent passes an `ActionContext`, its abort signal is forwarded as `config.abortSignal`.
+The client is created once in the factory (or taken from `options.client`) and reused. When the agent passes an `ActionContext`, its abort signal is forwarded as `config.abortSignal`, and `ctx` is forwarded to `prompt`, `messages`, `system`, `onDelta`, `onToolCall`, `onToolResult`, and `onResponse`.
 
 #### Client
 
-- `client` (optional) — Existing `GoogleGenAI` instance or compatible client. When set, `apiKey` and `baseURL` are ignored.
+- `client` (optional) — Existing `GoogleGenAI` instance or compatible client (supports both Google AI Studio and Vertex AI). When set, `apiKey` and `baseURL` are ignored.
 - `apiKey` (optional) — Used when `client` is omitted. The SDK also reads `GOOGLE_API_KEY`, then `GEMINI_API_KEY`. If both are set, the SDK uses `GOOGLE_API_KEY`.
 - `baseURL` (optional) — Custom endpoint. Sent as `httpOptions.baseUrl`.
 - `model` (optional) — Default: `gemini-flash-latest`.
 
 #### Prompt (exactly one of `prompt` or `messages`)
 
-- `prompt` — `(state) => string` turned into a single user content.
-- `messages` — `(state) => GeminiMessage[]` for multi-turn history. Roles are `user`, `model`, or `assistant`. `assistant` is sent as `model`.
-- `system` — `string` or `(state) => string`. Sent as `config.systemInstruction`, not as a message.
+- `prompt` — `(state, ctx?) => string | GeminiPart[] | Promise<...>` turned into a single user turn. Supports multimodal parts (`inlineData`, `fileData`, `text`).
+- `messages` — `(state, ctx?) => GeminiMessage[] | Promise<...>` for multi-turn history. Roles are `user`, `model`, or `assistant` (`assistant` is sent as `model`). Message `content` may be a `string` or `GeminiPart[]`.
+- `system` — `string` or `(state, ctx?) => string | Promise<string>`. Sent as `config.systemInstruction`, not as a message.
 
 #### Result
 
-- `onResponse` — `(result, state) => void | Promise<void>`. Always receives:
+- `onResponse` — `(result, state, ctx?) => void | Promise<void>`. Always receives:
 
-  | Field          | Meaning                                                                   |
-  | -------------- | ------------------------------------------------------------------------- |
-  | `text`         | Concatenated text parts. Thought parts are skipped. Empty string if none. |
-  | `data`         | `text` when no `schema`; parsed value when `schema` is set                |
-  | `usage`        | `{ promptTokens, completionTokens, totalTokens }` from `usageMetadata`    |
-  | `finishReason` | API `finishReason` (`STOP`, `MAX_TOKENS`, …), or `null`                   |
-  | `model`        | `modelVersion` from the API, or the requested model                       |
-  | `raw`          | The response, or the last stream chunk                                    |
+  | Field               | Meaning                                                                                                 |
+  | ------------------- | ------------------------------------------------------------------------------------------------------- |
+  | `text`              | Concatenated visible text parts. Thought parts are skipped. Empty string if none.                       |
+  | `data`              | `text` when no `schema`; parsed (and Zod-inferred) value when `schema` is set                           |
+  | `usage`             | `{ promptTokens, completionTokens, totalTokens, thoughtsTokens?, cachedTokens?, toolUsePromptTokens? }` |
+  | `finishReason`      | API `finishReason` (`STOP`, `MAX_TOKENS`, …), or `null`                                                 |
+  | `model`             | `modelVersion` from the API, or the requested model                                                     |
+  | `raw`               | The response, or the last stream chunk                                                                  |
+  | `thoughts`          | Concatenated thought text when `thinking.includeThoughts` is `true`                                     |
+  | `toolCalls`         | Function calls observed or executed during the action                                                   |
+  | `groundingMetadata` | Citations / search metadata when `googleSearch` (or grounding) is enabled                               |
+  | `blockReason`       | Present when `promptFeedback.blockReason` indicates the prompt was blocked                              |
 
-- `onDelta` — `(delta, state) => void | Promise<void>`. Uses `models.generateContentStream`. Each non-empty text chunk is emitted; `onResponse` still runs once at the end.
+- `onDelta` — `(delta, state, ctx?) => void | Promise<void>`. Uses `models.generateContentStream`. Each non-empty text chunk is emitted; `onResponse` still runs once at the end.
 
-#### Generation
+#### Generation, Thinking, Grounding & Tools
 
 - `maxTokens` — Sent as `maxOutputTokens` only when set. Gemini does not require it.
 - `temperature` — Optional passthrough.
-- `schema` — JSON Schema object, or a Zod-like object with `safeParse`. Enables structured output; `result.data` is the parsed value.
+- `schema` — JSON Schema object, or a Zod schema (automatically infers `result.data` type in TypeScript; Zod 4 `toJSONSchema` conversion is cached once per action).
 - `schemaName` — Kept for adapter API parity. `responseJsonSchema` has no name field, so this value is not sent.
+- `thinking` — `{ budget?, level?, includeThoughts? }` mapped to `config.thinkingConfig`.
+- `googleSearch` — Set `true` to enable built-in Google Search grounding (`tools: [{ googleSearch: {} }]`).
+- `tools` — Array of `GeminiTool` declarations (accepts JSON Schema or Zod `parameters`). Provide `execute` on tools for an automatic bounded tool loop (default `maxToolRounds: 5`, `toolErrorBehavior: 'return'`), or omit `execute` to handle `result.toolCalls` inside `onResponse`. Preserves raw `thoughtSignature` across tool turns on Gemini thinking models.
+- `onToolCall` / `onToolResult` — Optional lifecycle hooks around each tool execution.
+- `config` — Escape hatch merged into `@google/genai`'s `request.config` (e.g., `topP`, `topK`, `stopSequences`, `seed`, `safetySettings`, `cachedContent`). Explicit adapter options take precedence.
 
 ## Examples
 
@@ -234,7 +243,9 @@ const stream = createGeminiAction({
 
 `onDelta` plus `schema` is allowed: deltas are the raw text (usually JSON), and `result.data` is parsed after the stream ends.
 
-### Chained triggers
+### Chained triggers (using `ctx.updateState`)
+
+Use `ctx?.updateState?.(...)` inside `onResponse` so downstream triggers always run in a fresh evaluation pass regardless of registration order or priority:
 
 ```typescript
 interface ProcessState {
@@ -249,32 +260,66 @@ const agent = new Agent<ProcessState>({
 
 const client = new GoogleGenAI({});
 
-const summarize = createGeminiAction({
+const summarize = createGeminiAction<ProcessState>({
   client,
   prompt: (state) => `Summarize: ${state.text}`,
-  onResponse: (result, state) => {
-    state.summary = result.text;
+  onResponse: (result, _state, ctx) => {
+    ctx?.updateState?.({ summary: result.text });
   },
 });
 
-const analyzeSentiment = createGeminiAction({
+const analyzeSentiment = createGeminiAction<ProcessState>({
   client,
   prompt: (state) => `Analyze sentiment of: ${state.summary}`,
-  onResponse: (result, state) => {
-    state.sentiment = result.text;
+  onResponse: (result, _state, ctx) => {
+    ctx?.updateState?.({ sentiment: result.text });
   },
 });
 
-agent.addTrigger({
-  id: 'summarize-trigger',
-  check: (state) => !!state.text && !state.summary,
-  actions: [summarize],
+agent.when((state) => !!state.text && !state.summary, [summarize], { fireOn: 'edge' });
+agent.when((state) => !!state.summary && !state.sentiment, [analyzeSentiment], { fireOn: 'edge' });
+```
+
+### Tool / function calling
+
+Pass `tools` with `execute` handlers (or use `defineGeminiTool` for Zod argument inference) to run a bounded multi-turn tool loop automatically:
+
+```typescript
+import { z } from 'zod';
+import { createGeminiAction, defineGeminiTool } from '@agentiny/gemini';
+
+const getWeather = defineGeminiTool({
+  name: 'getWeather',
+  description: 'Get the current weather for a city',
+  parameters: z.object({ city: z.string() }),
+  execute: async ({ city }) => ({ city, tempC: 21, condition: 'sunny' }),
 });
 
-agent.addTrigger({
-  id: 'analyze-trigger',
-  check: (state) => !!state.summary && !state.sentiment,
-  actions: [analyzeSentiment],
+const assistant = createGeminiAction({
+  client,
+  prompt: (state: { question: string; answer?: string }) => state.question,
+  tools: [getWeather],
+  maxToolRounds: 5,
+  onResponse: (result, _state, ctx) => {
+    ctx?.updateState?.({ answer: result.text });
+  },
+});
+```
+
+### Multimodal inputs, thinking & Google Search grounding
+
+```typescript
+const inspectImage = createGeminiAction({
+  client,
+  thinking: { budget: 0 }, // disable thinking for fast, cheap classification
+  googleSearch: true, // enable Google Search grounding
+  prompt: (state: { imageBase64: string }) => [
+    { text: 'Identify this landmark and share a recent fact about it.' },
+    { inlineData: { mimeType: 'image/jpeg', data: state.imageBase64 } },
+  ],
+  onResponse: (result, _state, ctx) => {
+    ctx?.updateState?.({ answer: result.text, sources: result.groundingMetadata });
+  },
 });
 ```
 

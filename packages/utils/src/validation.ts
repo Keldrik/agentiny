@@ -1,11 +1,16 @@
-import type { ActionFn } from '@agentiny/core';
+import type { ActionContext, ActionFn } from '@agentiny/core';
 
-type ZodParseResult =
-  | { success: true; data: unknown }
-  | { success: false; error?: { errors?: unknown[] } };
+type ZodParseError = {
+  issues?: unknown[];
+  errors?: unknown[];
+};
 
-interface ZodLikeSchema {
-  safeParse: (state: unknown) => ZodParseResult;
+type ZodParseResult<T = unknown> =
+  | { success: true; data: T }
+  | { success: false; error?: ZodParseError };
+
+export interface ZodLikeSchema<T = unknown> {
+  safeParse: (state: unknown) => ZodParseResult<T>;
 }
 
 /**
@@ -18,7 +23,7 @@ export class ValidationError extends Error {
    * Create a new ValidationError instance
    *
    * @param message - Error message
-   * @param errors - Validation errors
+   * @param errors - Validation issues/errors
    */
   constructor(
     message: string,
@@ -40,123 +45,73 @@ export interface ValidationOptions<T = unknown> {
 }
 
 /**
- * Wraps an action with validation
- *
- * @template TState - The type of the agent's state
- * @param action - Action to wrap
- * @param options - Validation options
- * @returns Wrapped action with validation
- *
- * @throws {ValidationError} If validation fails
- *
- * @example
- * ```typescript
- * import { withValidation } from '@agentiny/utils';
- * import { Agent } from '@agentiny/core';
- *
- * interface ValidState {
- *   data: string;
- * }
- *
- * const agent = new Agent();
- * const validatedAction = withValidation(
- *   async (state) => { console.log(state.data); },
- *   {
- *     validate: (state): state is ValidState =>
- *       typeof state === 'object' &&
- *       state !== null &&
- *       'data' in state &&
- *       typeof (state as any).data === 'string'
- *   }
- * );
- *
- * agent.addTrigger({
- *   id: 'validated-action',
- *   check: () => true,
- *   actions: [validatedAction]
- * });
- * ```
+ * Wraps an action with validation using a type guard function.
+ * Forwards `ActionContext` (`ctx`) to the wrapped action.
  */
-export function withValidation<TState = unknown>(
-  action: ActionFn<TState>,
+export function withValidation<TState = unknown, TPayload = unknown>(
+  action: ActionFn<TState, TPayload>,
   options: ValidationOptions<TState>,
-): ActionFn<unknown> {
-  return async (state: unknown): Promise<void> => {
+): ActionFn<unknown, TPayload> {
+  return async (state: unknown, ctx?: ActionContext<TPayload, unknown>): Promise<void> => {
     if (!options.validate(state)) {
       throw new ValidationError('State validation failed');
     }
-    await Promise.resolve(action(state));
+    await Promise.resolve(
+      ctx !== undefined ? action(state, ctx as ActionContext<TPayload, TState>) : action(state),
+    );
   };
 }
 
 /**
- * Wraps an action with Zod schema validation
+ * Wraps an action with Zod schema validation (compatible with Zod v3 and v4).
  *
- * @template TState - The type of the agent's state
- * @param action - Action to wrap
- * @param schema - Zod schema for validation
- * @returns Wrapped action with Zod validation
- *
- * @throws {ValidationError} If validation fails
- * @throws {Error} If Zod is not installed
- *
- * @example
- * ```typescript
- * import { withSchema } from '@agentiny/utils';
- * import { z } from 'zod';
- * import { Agent } from '@agentiny/core';
- *
- * const schema = z.object({
- *   data: z.string(),
- *   count: z.number().min(0)
- * });
- *
- * const agent = new Agent();
- * const validatedAction = withSchema(
- *   async (state) => { console.log(state.data); },
- *   schema
- * );
- *
- * agent.addTrigger({
- *   id: 'validated-action',
- *   check: () => true,
- *   actions: [validatedAction]
- * });
- * ```
+ * Forwards `ActionContext` (`ctx`) to the wrapped action. Runtime errors thrown
+ * by the wrapped action propagate directly without being wrapped in `ValidationError`.
  */
-
-export function withSchema<TState = unknown>(
-  action: ActionFn<TState>,
+export function withSchema<TState = unknown, TPayload = unknown>(
+  action: ActionFn<TState, TPayload>,
+  schema: ZodLikeSchema<TState>,
+): ActionFn<unknown, TPayload>;
+export function withSchema<TState = unknown, TPayload = unknown>(
+  action: ActionFn<TState, TPayload>,
   schema: unknown,
-): ActionFn<unknown> {
-  return async (state: unknown): Promise<void> => {
+): ActionFn<unknown, TPayload>;
+export function withSchema<TState = unknown, TPayload = unknown>(
+  action: ActionFn<TState, TPayload>,
+  schema: unknown,
+): ActionFn<unknown, TPayload> {
+  return async (state: unknown, ctx?: ActionContext<TPayload, unknown>): Promise<void> => {
+    let parsed: TState;
     try {
-      if (!schema || typeof schema !== 'object' || !('safeParse' in schema)) {
+      if (
+        !schema ||
+        typeof schema !== 'object' ||
+        !('safeParse' in schema) ||
+        typeof (schema as ZodLikeSchema).safeParse !== 'function'
+      ) {
         throw new ValidationError('Invalid schema: expected a Zod schema');
       }
 
-      const result = (schema as ZodLikeSchema).safeParse(state);
+      const result = (schema as ZodLikeSchema<TState>).safeParse(state);
 
       if (!result.success) {
-        throw new ValidationError(
-          `State validation failed: ${JSON.stringify(result.error?.errors)}`,
-          result.error?.errors,
-        );
+        const issues = result.error?.issues ?? result.error?.errors;
+        throw new ValidationError(`State validation failed: ${JSON.stringify(issues)}`, issues);
       }
 
-      await Promise.resolve(action(result.data as TState));
+      parsed = result.data;
     } catch (error) {
-      // Re-throw validation errors as-is
       if (error instanceof ValidationError) {
         throw error;
       }
-
-      // Wrap other errors
       if (error instanceof Error) {
         throw new ValidationError(`Validation error: ${error.message}`);
       }
-
       throw new ValidationError('Unknown validation error');
     }
+
+    await Promise.resolve(
+      ctx !== undefined ? action(parsed, ctx as ActionContext<TPayload, TState>) : action(parsed),
+    );
   };
 }

@@ -60,7 +60,7 @@ export interface ConditionResult {
 export async function evaluateConditions<TState>(
   conditions: readonly ConditionFn<TState>[],
   state: TState,
-  ctx?: ActionContext,
+  ctx?: ActionContext<unknown, TState>,
 ): Promise<ConditionResult> {
   if (conditions.length === 0) {
     return { passed: true, errors: [] };

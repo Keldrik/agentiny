@@ -28,6 +28,7 @@
  */
 
 export { createGeminiAction } from './adapter';
+export { defineGeminiTool } from './tools';
 export type {
   GeminiActionOptions,
   GeminiActionResult,
@@ -36,6 +37,13 @@ export type {
   GeminiGenerateContentConfig,
   GeminiGenerateContentRequest,
   GeminiMessage,
+  GeminiMessageContent,
+  GeminiPart,
   GeminiRole,
+  GeminiThinkingConfig,
+  GeminiThinkingLevel,
+  GeminiTool,
+  GeminiToolCall,
   GeminiUsage,
+  ZodLikeSchema,
 } from './types';

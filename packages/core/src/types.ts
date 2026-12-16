@@ -1,4 +1,15 @@
 /**
+ * Partial object or functional updater accepted by `agent.updateState()` and `ctx.updateState()`.
+ */
+export type StateUpdater<TState> = Partial<TState> | ((prev: TState) => Partial<TState>);
+
+/**
+ * Controls whether a trigger fires on every cycle while its check is true (`'level'`, default)
+ * or only on a `false -> true` transition (`'edge'`).
+ */
+export type TriggerFireMode = 'level' | 'edge';
+
+/**
  * Function type for trigger checks
  *
  * @template TState - The type of the state object
@@ -9,7 +20,7 @@
  */
 export type TriggerFn<TState = unknown, TPayload = unknown> = (
   state: TState,
-  ctx?: ActionContext<TPayload>,
+  ctx?: ActionContext<TPayload, TState>,
 ) => boolean | Promise<boolean>;
 
 /**
@@ -23,7 +34,7 @@ export type TriggerFn<TState = unknown, TPayload = unknown> = (
  */
 export type ConditionFn<TState = unknown, TPayload = unknown> = (
   state: TState,
-  ctx?: ActionContext<TPayload>,
+  ctx?: ActionContext<TPayload, TState>,
 ) => boolean | Promise<boolean>;
 
 /**
@@ -44,9 +55,15 @@ export type WaitForPredicate<TState = unknown> = (state: TState) => boolean;
  * Callbacks may ignore this argument. Long-running actions should observe
  * `signal` and abort when the agent is stopped or paused.
  *
+ * When invoked by `Agent`, the state and event helpers (`getState`, `setState`,
+ * `updateState`, `emitEvent`) are always populated so actions do not need to
+ * close over the agent instance. They are optional on the interface so standalone
+ * callers of `executeActions()` / `evaluateConditions()` do not need to supply them.
+ *
  * @template TPayload - Payload type for a message-channel delivery
+ * @template TState - State type of the owning agent
  */
-export interface ActionContext<TPayload = unknown> {
+export interface ActionContext<TPayload = unknown, TState = unknown> {
   /**
    * Aborted when the agent is stopped or paused.
    */
@@ -61,19 +78,37 @@ export interface ActionContext<TPayload = unknown> {
    * The value may itself be `undefined`.
    */
   payload?: TPayload;
+  /**
+   * Read the agent's current state. Always populated by `Agent`.
+   */
+  getState?(): TState;
+  /**
+   * Replace the agent's state and schedule a re-evaluation pass. Always populated by `Agent`.
+   */
+  setState?(newState: TState): void;
+  /**
+   * Shallow-merge a partial object or functional updater into the agent's state
+   * and schedule a re-evaluation pass. Always populated by `Agent`.
+   */
+  updateState?(update: StateUpdater<TState>): void;
+  /**
+   * Emit a named event on the owning agent. Always populated by `Agent`.
+   */
+  emitEvent?<TEventPayload = unknown>(event: string, ...args: [TEventPayload] | []): void;
 }
 
 /**
  * Function type for actions to execute
  *
  * @template TState - The type of the state object
+ * @template TPayload - Payload type for a message-channel delivery
  * @param state - Current state (may be mutated)
- * @param ctx - Optional execution context (signal, triggerId, and payload for message events)
+ * @param ctx - Optional execution context (signal, triggerId, helpers, and payload for message events)
  * @returns Void or promise
  */
 export type ActionFn<TState = unknown, TPayload = unknown> = (
   state: TState,
-  ctx?: ActionContext<TPayload>,
+  ctx?: ActionContext<TPayload, TState>,
 ) => void | Promise<void>;
 
 /**
@@ -82,6 +117,85 @@ export type ActionFn<TState = unknown, TPayload = unknown> = (
  * @param error - The error to log
  */
 export type LoggerFn = (error: unknown) => void;
+
+/**
+ * Optional lifecycle and execution observability hooks for debugging and metrics.
+ *
+ * Errors thrown by hooks are caught and forwarded to `onError` (or `logger`)
+ * so observability never crashes the execution loop.
+ */
+export interface AgentHooks<TState = unknown> {
+  /** Called whenever state changes via `setState`, `updateState`, or `reset`. */
+  onStateChange?: (next: TState, prev: TState) => void;
+  /** Called after each trigger check evaluates. */
+  onTriggerCheck?: (info: { triggerId: string; matched: boolean }) => void;
+  /** Called when a trigger's conditions fail or throw. */
+  onConditionFail?: (info: { triggerId: string; errors: readonly Error[] }) => void;
+  /** Called right before a trigger's actions start executing. */
+  onTriggerFire?: (info: { triggerId: string; fireCount: number }) => void;
+  /** Called immediately before each individual action in a trigger runs. */
+  onActionStart?: (info: { triggerId: string; actionIndex: number }) => void;
+  /** Called immediately after each individual action finishes or throws. */
+  onActionEnd?: (info: {
+    triggerId: string;
+    actionIndex: number;
+    durationMs: number;
+    error?: Error;
+  }) => void;
+}
+
+/**
+ * Runtime statistics for a single registered trigger.
+ */
+export interface TriggerStats {
+  id: string;
+  disabled: boolean;
+  fireCount: number;
+  lastFiredAt: number | null;
+  pendingDelay: boolean;
+  pendingDebounce: boolean;
+  cooldownRemainingMs: number;
+}
+
+/**
+ * Runtime inspection snapshot returned by `agent.inspect()`.
+ */
+export interface AgentInspection {
+  status: AgentStatus;
+  triggerCount: number;
+  triggers: TriggerStats[];
+  eventChannels: Record<
+    string,
+    {
+      mode: 'signal' | 'message' | 'unassigned';
+      listeners: number;
+      queueLength: number;
+    }
+  >;
+}
+
+/**
+ * Shared options bag accepted by convenience trigger registration methods
+ * (`when`, `once`, `on`).
+ */
+export interface TriggerOptions {
+  /** Custom trigger id. Auto-generated when omitted. */
+  id?: string;
+  /** Whether the trigger repeats after firing. */
+  repeat?: boolean;
+  /** Non-blocking delay in milliseconds before running actions. Mutually exclusive with `debounce`. */
+  delay?: number;
+  /** Trailing-edge debounce in milliseconds. Resets while the trigger keeps matching. Mutually exclusive with `delay`. */
+  debounce?: number;
+  /** Minimum interval in milliseconds between consecutive fires of this trigger. */
+  cooldown?: number;
+  /** Maximum number of fires before auto-removal. */
+  maxFires?: number;
+  /** Evaluation priority. Higher values run first. */
+  priority?: number;
+  /** `'level'` (default) fires while check stays true; `'edge'` fires only on `false -> true` transitions. */
+  fireOn?: TriggerFireMode;
+}
 
 /**
  * Configuration for creating an Agent
@@ -119,6 +233,20 @@ export interface AgentConfig<TState = unknown> {
    * @default console.error
    */
   logger?: LoggerFn;
+  /**
+   * Optional lifecycle observability hooks for tracing and metrics.
+   */
+  hooks?: AgentHooks<TState>;
+  /**
+   * Maximum number of queued payloads retained per message-channel event.
+   * When exceeded, the oldest payload(s) are dropped and `onEventQueueOverflow` is called.
+   * Unbounded when omitted.
+   */
+  maxEventQueueSize?: number;
+  /**
+   * Called when a message-channel event drops an oldest payload due to `maxEventQueueSize`.
+   */
+  onEventQueueOverflow?: (event: string, droppedPayload: unknown) => void;
 }
 
 /**
@@ -155,8 +283,29 @@ export interface Trigger<TState = unknown> {
    * delayed trigger waits. Actions always receive a fresh state snapshot
    * taken immediately before execution (not the pre-delay state).
    * At most one delay may be pending per trigger at a time.
+   * Mutually exclusive with `debounce`.
    */
   delay?: number;
+  /**
+   * Trailing-edge debounce in milliseconds.
+   *
+   * Each time the trigger matches while a debounce timer is pending, the timer
+   * resets. If the trigger check turns false before the timer expires, the
+   * pending execution is cancelled. Mutually exclusive with `delay`.
+   */
+  debounce?: number;
+  /**
+   * Minimum gap in milliseconds between consecutive fires of this trigger.
+   * Checks that pass while on cooldown are skipped until the cooldown elapses.
+   */
+  cooldown?: number;
+  /**
+   * Controls when a state trigger fires:
+   * - `'level'` (default): fires on any evaluation pass where `check` returns true.
+   * - `'edge'`: fires only on a `false -> true` transition of `check`.
+   * @default 'level'
+   */
+  fireOn?: TriggerFireMode;
   /**
    * Maximum number of times this trigger may fire before being automatically removed.
    * When both maxFires and repeat: false are set, the trigger is removed after the first fire.

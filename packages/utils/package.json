@@ -1,6 +1,6 @@
 {
   "name": "@agentiny/utils",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Optional utilities for @agentiny/core",
   "repository": "https://github.com/Keldrik/agentiny",
   "publishConfig": {
@@ -39,7 +39,9 @@
   ],
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest",
+    "test:run": "vitest run"
   },
   "keywords": [
     "agent",
@@ -51,19 +53,21 @@
   "author": "Thomas Wiegold",
   "license": "MIT",
   "peerDependencies": {
-    "@agentiny/core": "*"
+    "@agentiny/core": ">=0.10.0 <1.0.0",
+    "zod": "^3.25 || ^4.0"
   },
   "peerDependenciesMeta": {
     "@agentiny/core": {
       "optional": false
+    },
+    "zod": {
+      "optional": true
     }
-  },
-  "optionalDependencies": {
-    "zod": "^4.1.12"
   },
   "devDependencies": {
     "@agentiny/core": "*",
     "@types/node": "^24.8.1",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.9"
   }
 }

@@ -49,9 +49,9 @@ npm run test:run -w @agentiny/openai
 npm run build -w @agentiny/utils
 ```
 
-Utils does not have a test suite yet. The root test command runs the core,
-OpenAI, Anthropic, and Gemini suites. Package type checks currently cover
-source files, not tests or the JavaScript demo.
+The root test command runs all five workspace test suites (`core`, `utils`,
+`openai`, `anthropic`, and `gemini`). Package type checks currently cover
+source files, not tests or the JavaScript demos.
 
 ## Linting and formatting
 

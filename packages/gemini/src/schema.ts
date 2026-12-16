@@ -1,10 +1,14 @@
-export interface ZodLikeSchema<T = unknown> {
-  safeParse: (data: unknown) => { success: true; data: T } | { success: false; error?: unknown };
-}
+import type { ZodLikeSchema } from './types';
+
+export type { ZodLikeSchema };
 
 export interface GeminiResponseConfig {
   responseMimeType: 'application/json';
   responseJsonSchema?: unknown;
+}
+
+export interface ParseStructuredContext {
+  finishReason?: string | null;
 }
 
 export function isZodLike(schema: unknown): schema is ZodLikeSchema {
@@ -54,24 +58,85 @@ export async function jsonSchemaFromZod(schema: unknown): Promise<unknown | unde
   }
 }
 
+function formatZodIssues(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return typeof error === 'string' && error.length > 0 ? error : undefined;
+  }
+  const record = error as Record<string, unknown>;
+  const rawIssues = Array.isArray(record['issues'])
+    ? record['issues']
+    : Array.isArray(record['errors'])
+      ? record['errors']
+      : undefined;
+
+  if (rawIssues && rawIssues.length > 0) {
+    const formatted = rawIssues
+      .slice(0, 3)
+      .map((issue) => {
+        if (typeof issue !== 'object' || issue === null) {
+          return String(issue);
+        }
+        const item = issue as Record<string, unknown>;
+        const path =
+          Array.isArray(item['path']) && item['path'].length > 0
+            ? `${item['path'].join('.')}: `
+            : '';
+        const message =
+          typeof item['message'] === 'string' ? item['message'] : JSON.stringify(item);
+        return `${path}${message}`;
+      })
+      .join('; ');
+    return formatted.length > 0 ? formatted : undefined;
+  }
+
+  if (typeof record['message'] === 'string' && record['message'].length > 0) {
+    return record['message'];
+  }
+
+  return undefined;
+}
+
+function errorWithCause(message: string, cause?: unknown): Error {
+  const err = new Error(message) as Error & { cause?: unknown };
+  if (cause !== undefined) {
+    err.cause = cause;
+  }
+  return err;
+}
+
 /**
  * Parses model text into structured data. Zod-like schemas are validated with `safeParse`.
  *
  * @throws {Error} When the text is not valid JSON, or when `safeParse` fails.
  */
-export function parseStructured<TParsed>(text: string, schema: unknown): TParsed {
+export function parseStructured<TParsed>(
+  text: string,
+  schema: unknown,
+  context?: ParseStructuredContext,
+): TParsed {
   let json: unknown;
   try {
     json = JSON.parse(text) as unknown;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`createGeminiAction: response was not valid JSON: ${detail}`);
+    const finishNote =
+      context?.finishReason && context.finishReason !== 'STOP'
+        ? ` (finishReason: ${context.finishReason})`
+        : '';
+    throw errorWithCause(
+      `createGeminiAction: response was not valid JSON${finishNote}: ${detail}`,
+      error,
+    );
   }
 
   if (isZodLike(schema)) {
     const result = schema.safeParse(json);
     if (!result.success) {
-      throw new Error('createGeminiAction: response failed schema validation');
+      const details = formatZodIssues(result.error);
+      const message = details
+        ? `createGeminiAction: response failed schema validation: ${details}`
+        : 'createGeminiAction: response failed schema validation';
+      throw errorWithCause(message, result.error);
     }
     return result.data as TParsed;
   }

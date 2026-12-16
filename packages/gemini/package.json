@@ -1,6 +1,6 @@
 {
   "name": "@agentiny/gemini",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Google Gemini adapter for @agentiny/core",
   "repository": "https://github.com/Keldrik/agentiny",
   "publishConfig": {
@@ -38,7 +38,7 @@
   "author": "Thomas Wiegold",
   "license": "MIT",
   "peerDependencies": {
-    "@agentiny/core": "*",
+    "@agentiny/core": ">=0.10.0 <1.0.0",
     "@google/genai": ">=1.9.0 <3",
     "zod": "^3.25 || ^4.0"
   },
