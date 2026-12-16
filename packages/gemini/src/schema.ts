@@ -48,7 +48,9 @@ export function buildResponseConfig(schema: unknown): GeminiResponseConfig | und
  */
 export async function jsonSchemaFromZod(schema: unknown): Promise<unknown | undefined> {
   try {
-    const zod = (await import('zod')) as { toJSONSchema?: (value: unknown) => unknown };
+    // Indirection keeps `zod` truly optional at type-check time when not installed.
+    const moduleName: string = 'zod';
+    const zod = (await import(moduleName)) as { toJSONSchema?: (value: unknown) => unknown };
     if (typeof zod.toJSONSchema !== 'function') {
       return undefined;
     }
